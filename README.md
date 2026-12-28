@@ -34,10 +34,10 @@ k573/                      Python package (Python 3; Pillow and numpy only where
                            regenerate; zero_is_no_card for images whose card count is 0)
   cdpaths.py               point a game's flash image at its own CD folder and IN/ image names on
                            a shared installer disc; onboard checksum reseal
-  makedisc.py              the installer-disc builder engine (plan, build, size); each Fix repo's
+  discbuild.py             the installer-disc builder engine (plan, build, size); each Fix repo's
                            tools/disc/makedisc.py holds its GAMES/PRESETS and calls configure()
                            and main()
-  mametest.py              install a disc's menu entry in MAME, boot it from flash, drive it,
+  disctest.py              install a disc's menu entry in MAME, boot it from flash, drive it,
                            contact sheets; each Fix repo's tools/disc/mametest.py runs main()
   ddrfs.py                 read the 573 flash file system (FlashFS, khash, crypt, TABLE_START)
   konami_lz.py             Konami's LZ (decompress, with lenient=; compress)
@@ -46,7 +46,7 @@ mame/lua/
   install.lua              drive the SuperDisc installer menu in MAME (DDRS_MIX_PRESSES,
                            DDRS_CONFIRM, DDRS_STOP, DDRS_EXTRA_LUA)
   boot.lua                 boot an installed game from flash and play a key sequence (DDRFIX_SEQ,
-                           DDRFIX_STOP, DDRFIX_EVERY, DDRFIX_TEST_HOLD); used by mametest.py
+                           DDRFIX_STOP, DDRFIX_EVERY, DDRFIX_TEST_HOLD); used by disctest.py
   watchdog.lua             log gaps between 573 watchdog kicks longer than the hardware allows
                            (load with DDRS_EXTRA_LUA under install.lua)
 ```
@@ -84,7 +84,7 @@ such as fancymenu's header text).
 Paths the library works out by itself assume the submodule sits at `<repo>/lib/k573tools`:
 fancymenu's MIPS toolchain (`<repo>/Source/toolchain/gcc`, or `DDRSHINE_MIPS_GCC`) and
 `installer.py list`'s default DVD image (`<repo>/Source/clarity-with-stage2-dvd.iso`, or
-`DDRSHINE_SOURCE`). The disc builder takes the repo's `Source/` from `makedisc.configure()`.
+`DDRSHINE_SOURCE`). The disc builder takes the repo's `Source/` from `discbuild.configure()`.
 
 Environment: `DDRFIX_MAME` (MAME folder with chdman.exe and ksys573.exe, default
 `H:\Github\mame`), `DDRFIX_SUPERDISC` (the SuperDisc DVD image or its PSX.EXE),

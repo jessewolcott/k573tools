@@ -1,7 +1,8 @@
 """Test an installer disc in MAME: install menu entry N on a fresh machine, power-cycle with
 DIP 4 on and TEST held, boot the game from flash with the disc still in, drive it, take
 screenshots and make contact sheets. Each Fix repo's tools/disc/mametest.py runs main() with its
-own --help text.
+own --help text. (This module isn't called mametest so that it can't be mistaken for a repo's
+mametest.py on sys.path.)
 
     python tools/disc/mametest.py --chd Source/out/DDR5thMixFix.chd --entry 0 \\
         --out Source/runs/disc-5th [--seq "60:C,62:S,70:S"] [--stop 200] [--every 10]

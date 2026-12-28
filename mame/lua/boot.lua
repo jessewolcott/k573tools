@@ -8,7 +8,7 @@
 -- Every key press is followed by a snapshot 1 s later. Times are emulated seconds from power-on:
 -- the final-disc test (docs/installer.md) used "120:C,121:C,130:S,140:S,150:S,185:X,187:X,189:X":
 -- two coins, Start through the menus, then three forward moves on the Select Music wheel.
--- Run it through k573/mametest.py (a Fix repo's tools/disc/mametest.py), which sets these variables.
+-- Run it through k573/disctest.py (a Fix repo's tools/disc/mametest.py), which sets these variables.
 local P = manager.machine.ioport.ports
 P[":IN1"].fields["Start Up Device"].user_value = 0       -- 0 = Flash ROM (DIPSW4 ON)
 local test = P[":IN3"].fields["Service Mode"]

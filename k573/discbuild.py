@@ -8,12 +8,13 @@ a folder of its own (cdpaths.py patches the folder name in its program), so game
 use /DAT/ can share the disc.
 
 The games, presets and banner colours are the using repo's: its tools/disc/makedisc.py defines
-GAMES, PRESETS and BANNER_RGB and calls configure() and then main():
+GAMES, PRESETS and BANNER_RGB and calls configure() and then main(). (This module isn't called
+makedisc so that it can't be mistaken for the repo's makedisc.py on sys.path.)
 
-    import makedisc as engine              # this module (lib/k573tools/k573 on sys.path)
-    engine.configure(source=SOURCE, games=GAMES, presets=PRESETS, banner_rgb=BANNER_RGB,
-                     dvd_candidates=[...])
-    engine.main(description=__doc__)
+    import discbuild                       # this module (lib/k573tools/k573 on sys.path)
+    discbuild.configure(source=SOURCE, games=GAMES, presets=PRESETS, banner_rgb=BANNER_RGB,
+                        dvd_candidates=[...])
+    discbuild.main(description=__doc__)
 
 GAMES[id] = dict(title=, engine=, version=,            # menu title and the graphical menu's info
                  onboard=(source iso, path) or a file, card=(source iso, path), a file or None,
@@ -420,7 +421,7 @@ def main(description=None, commands=None):
     commands: commands = {name: function() -> bool}, e.g. DDR3rdMixFix's selftest (exit status 0
     if it returns True). description: the --help text (the repo's makedisc.py docstring)."""
     if SOURCE is None:
-        raise SystemExit("makedisc: configure() first (the using repo's tools/disc/makedisc.py does)")
+        raise SystemExit("discbuild: configure() first (the using repo's tools/disc/makedisc.py does)")
     commands = commands or {}
     ap = argparse.ArgumentParser(description=description or __doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)

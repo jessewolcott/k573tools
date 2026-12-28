@@ -15,7 +15,7 @@ the three count immediates (slti 13 at 0x80317efc; the wrap value 12 at 0x80317f
 The PSX.EXE always comes from the user's own SuperDisc DVD; it is never stored in a repo.
 Disc builders (DDRShine's builds.py, makedisc.py) write one entry per game into it with
 write_menu (e.g. "3rdMIX KOREA2 FIX", /cdrom/IN/3KG, /cdrom/IN/3KC); MAME test tools
-(mametest.py, mame3.py, ddrshine.py test) use presses_for() to drive the menu.
+(disctest.py via the Fix repos' mametest.py, mame3.py, ddrshine.py test) use presses_for() to drive the menu.
 
     python lib/k573tools/k573/installer.py list [EXE]    # print a PSX.EXE's menu entries
 """
