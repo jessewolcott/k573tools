@@ -134,6 +134,10 @@ def add_files(iso: "Iso", dir_path: str, files: dict):
     old = [rec for _, rec in iso._records(dir_lba, dir_size)]
     existing = {rec[33:33 + rec[32]].split(b";")[0].upper() for rec in old}
     template = old[0]
+    # name new files the way the directory's files are named: the SuperDisc DVD has no ";1"
+    # versions, and a strict BIOS or driver may compare names exactly
+    files_old = [rec for rec in old if rec[33:33 + rec[32]] not in (b"\0", b"\1") and not rec[25] & 2]
+    version = b";1" if any(b";" in rec[33:33 + rec[32]] for rec in files_old) else b""
     new_recs = []
     iso.f.seek(0, 2)
     end_lba = (iso.f.tell() + SECTOR - 1) // SECTOR
@@ -143,7 +147,7 @@ def add_files(iso: "Iso", dir_path: str, files: dict):
             raise FileExistsError(f"{dir_path}/{name}")
         iso.f.seek(end_lba * SECTOR)
         iso.f.write(data + b"\0" * ((-len(data)) % SECTOR))
-        new_recs.append(_record(n + b";1", end_lba, len(data), template))
+        new_recs.append(_record(n + version, end_lba, len(data), template))
         end_lba += (len(data) + SECTOR - 1) // SECTOR
     recs = sorted(old + new_recs, key=_iso_key)
     # serialize: records never cross a sector boundary

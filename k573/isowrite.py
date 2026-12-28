@@ -7,6 +7,10 @@ so it can create folders, which the in-place patcher (iso9660.py) can't. Files a
 
 source kinds:  ("iso", image path, lba, size)   ("file", path)   ("bytes", data)
 
+File names are written without the ";1" version suffix, as on the SuperDisc DVD (the disc known
+to boot on real cabinets): the stock BIOS finds PSX.EXE either way, but a BIOS that compares
+names exactly may not.
+
 Layout written: system area (16 sectors of zeros), PVD at sector 16 (system id "PLAYSTATION",
 the volume id given), terminator at 17, little- then big-endian path tables from 18, the
 directories, then the files in the order given, then `pad_sectors` (64) of zeros.
@@ -70,8 +74,8 @@ def _date7():
 
 
 def _rec(ident: bytes, lba: int, size: int, is_dir: bool) -> bytes:
-    """One directory record (ident b"\\0" = ".", b"\\1" = "..", else NAME.EXT;1 or a folder name),
-    padded to an even length."""
+    """One directory record (ident b"\\0" = ".", b"\\1" = "..", else NAME.EXT or a folder name,
+    with no ";1" version, as on the SuperDisc DVD), padded to an even length."""
     n = 33 + len(ident)
     n += n & 1
     r = bytearray(n)
@@ -193,7 +197,7 @@ def write(out_path: str, files: dict, volume_id="DDRSHINE", pad_sectors=64, prog
         subs = sorted(dirs[d]["dirs"], key=lambda x: x.rsplit("/", 1)[-1])
         fls = sorted(dirs[d]["files"], key=lambda x: x.upper().rsplit("/", 1)[-1])
         named = [(s.rsplit("/", 1)[-1].encode(), s, True) for s in subs] + \
-                [(f.upper().rsplit("/", 1)[-1].encode() + b";1", f, False) for f in fls]
+                [(f.upper().rsplit("/", 1)[-1].encode(), f, False) for f in fls]
         return sorted(named, key=lambda x: x[0])
 
     for d in order:                                      # sizes don't depend on LBAs

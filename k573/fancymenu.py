@@ -1,13 +1,20 @@
-"""The graphical installer menu: build it, make its pictures, put it into PSX.EXE.
+"""The graphical installer menu: build it, make its pictures, hook it into PSX.EXE.
 
-PSX.EXE loads at 0x80300000 and leaves RAM 0x80220000-0x802fffff untouched (measured in MAME:
-zero when the menu shows, unchanged through an install). We prepend 0xE0000 bytes to the
-EXE's load image so it loads from 0x80220000:
+PSX.EXE keeps the SuperDisc DVD's exact shape (329,728 bytes, loaded at 0x80300000): that is the
+EXE known to boot on real cabinets, mod-board BIOSes included, and an EXE 1.2 MB long loaded at
+0x80220000 (the earlier design) did not boot on one. The menu therefore lives in its own file in
+the disc's root, MENU.BIN, the image of RAM from 0x80220000:
 
   0x80220000  menu.bin, the menu program (fancymenu/menu.c, built with mipsel-none-elf-gcc)
   0x80230000  the data block: pictures, the background video, the table pointer
-  0x80300000  the original EXE, unchanged except one word: the call to the text menu
-              (jal 0x80317c08 at 0x8030baec) becomes jal 0x80220000
+
+PSX.EXE gets two changes, both inside its own bytes: the loader stub (fancymenu/stub.c, 456
+bytes) goes into the dead printf jump table at 0x80300a18, and the call to the text menu
+(jal 0x80317c08 at 0x8030baec) becomes jal 0x80300a18. RAM 0x80220000-0x802fffff is untouched by
+the installer (measured in MAME: zero when the menu shows, unchanged through an install). The
+stub reads MENU.BIN there with the installer's own file routines (they kick the watchdog while
+the drive works), checks its length, word sum and magic, and jumps to the menu; if anything is
+wrong it runs the original text menu, so the disc always has a working installer.
 
 The menu draws, reads the pad, and when the player confirms it calls the installer's own
 entry-copy routine (0x80302010) with the chosen 12-byte table entry, as the text menu does, and
@@ -19,15 +26,18 @@ screen; the background video is MDEC data (mdecvid.py). The header line is HEADE
 HEADER_SUB ("DDRSHINE", "SUPERDISC INSTALLER" unless set_header() changes them; makedisc sets
 e.g. "3RD MIX OMNI" + "INSTALLER"). makedisc uses plain_banner (a striped banner with the
 title); DDRShine's builds.py uses title_screen, which needs DDRShine's tools/theme.py (importable
-as `theme`, or passed in). The prebuilt fancymenu/menu.bin is in git, so no MIPS compiler is
-needed unless menu.c changes. The design is documented in DDRShine's docs/superdisc.md ("The
-graphical menu"). The menu's "INSTALL MIX?" confirm screen is why MAME installs of these discs
-need DDRS_CONFIRM=1 (mame/lua/install.lua).
+as `theme`, or passed in). The prebuilt fancymenu/menu.bin and stub.bin are in git, so no MIPS
+compiler is needed unless menu.c or stub.c changes. The design is documented in DDRShine's
+docs/superdisc.md ("The graphical menu"). The menu's "INSTALL MIX?" confirm screen is why MAME
+installs of these discs need DDRS_CONFIRM=1 (mame/lua/install.lua).
+
+    exe, menu_file = install(exe, data_block(table_address(exe), entries, video))
+    files["PSX.EXE"] = exe; files[MENU_FILE] = menu_file      # (and the other boot names)
 
     python lib/k573tools/k573/fancymenu.py compile                     rebuild fancymenu/menu.bin
     python lib/k573tools/k573/fancymenu.py preview OUT.png [ENTRY...]  render the menu's pictures
 
-compile uses DDRSHINE_MIPS_GCC, else <repo>/Source/toolchain/gcc/bin/mipsel-none-elf-gcc, where
+compile builds both menu.bin and stub.bin; it uses DDRSHINE_MIPS_GCC, else <repo>/Source/toolchain/gcc/bin/mipsel-none-elf-gcc, where
 <repo> is the repo the library is a submodule of (lib/k573tools/k573 -> ../../..) or
 DDRSHINE_SOURCE in place of <repo>/Source.
 """
@@ -47,6 +57,7 @@ except ImportError:                 # imported as a top-level module (k573/ itse
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "fancymenu")
 BIN = os.path.join(SRC, "menu.bin")
+STUB_BIN = os.path.join(SRC, "stub.bin")
 # the using repo's Source/ (the library sits at <repo>/lib/k573tools/k573)
 SOURCE = os.environ.get("DDRSHINE_SOURCE") or os.path.join(HERE, "..", "..", "..", "Source")
 TOOLCHAIN = os.environ.get("DDRSHINE_MIPS_GCC") or os.path.join(
@@ -60,6 +71,12 @@ MAGIC = b"FMN1"
 CALL_AT = 0x8030baec
 TEXT_MENU = 0x80317c08
 TABLE_LUI, TABLE_ORI = 0x80317c80, 0x80317c84
+# the loader stub's home: the jump table of the printf the text menu was written over
+# (0x80300a18-0x80300bfc; no instruction or data word addresses it)
+STUB_ADDR, STUB_END = 0x80300a18, 0x80300bfc
+STUB_FIRST_WORD = 0x80318238                 # the stock table's first entry
+STUB_MARKER = b"STB1"
+MENU_FILE = "MENU.BIN"                       # in the disc's root; the stub opens /cdrom/MENU.BIN
 
 # picture sizes and VRAM places (x a multiple of 64; each inside one 256-line band)
 TITLE = (128, 12)
@@ -78,24 +95,35 @@ def jal(target):
     return 0x0C000000 | ((target >> 2) & 0x03FFFFFF)
 
 
-def compile_menu(out=BIN):
-    """Build fancymenu/menu.c into the flat binary `out` with the MIPS toolchain
-    (DDRSHINE_MIPS_GCC, default Source/toolchain/gcc/bin/mipsel-none-elf-gcc). Only needed after
-    changing menu.c; the built menu.bin is in git. Returns `out`.
-    """
+def _gcc():
     gcc = TOOLCHAIN + (".exe" if os.name == "nt" else "")
     if not os.path.exists(gcc):
         raise SystemExit(f"no MIPS compiler at {gcc} (DDRShine's docs/superdisc.md, 'Toolchain')")
+    return gcc
+
+
+def _build(src, ld, out):
+    """Compile fancymenu/`src` with linker script `ld` into the flat binary `out`."""
+    gcc = _gcc()
     elf = out + ".elf"
     subprocess.run([gcc, "-march=r3000", "-mtune=r3000", "-msoft-float", "-mno-abicalls", "-fno-pic",
                     "-G0", "-O2", "-ffreestanding", "-nostdlib", "-fno-builtin", "-Wall",
-                    "-T", os.path.join(SRC, "menu.ld"), "-o", elf, os.path.join(SRC, "menu.c"), "-lgcc"],
+                    "-T", os.path.join(SRC, ld), "-o", elf, os.path.join(SRC, src), "-lgcc"],
                    check=True)
     subprocess.run([gcc.replace("-gcc", "-objcopy"), "-O", "binary", elf, out], check=True)
     os.remove(elf)
-    size = os.path.getsize(out)
-    if size > DATA_ADDR - MENU_ADDR - 0x6000:  # leave room for its .bss (stage buffer)
-        raise SystemExit(f"menu.bin is {size} bytes; it must end well before the data block")
+    return os.path.getsize(out)
+
+
+def compile_menu(out=BIN, stub_out=STUB_BIN):
+    """Build fancymenu/menu.c into the flat binary `out` and fancymenu/stub.c into `stub_out` with
+    the MIPS toolchain (DDRSHINE_MIPS_GCC, default Source/toolchain/gcc/bin/mipsel-none-elf-gcc).
+    Only needed after changing menu.c or stub.c; the built files are in git. Returns `out`.
+    """
+    if _build("menu.c", "menu.ld", out) > DATA_ADDR - MENU_ADDR - 0x6000:  # room for its .bss
+        raise SystemExit(f"menu.bin is {os.path.getsize(out)} bytes; it must end well before the data block")
+    if _build("stub.c", "stub.ld", stub_out) > STUB_END - STUB_ADDR:
+        raise SystemExit(f"stub.bin is {os.path.getsize(stub_out)} bytes; the room is {STUB_END - STUB_ADDR}")
     return out
 
 
@@ -383,32 +411,62 @@ def table_address(exe) -> int:
     return (hi << 16) | lo
 
 
-def install(exe: bytes, data: bytes, menu_bin: bytes = None) -> bytes:
-    """A menu-table EXE (installer.write_menu) -> the same EXE with the graphical menu."""
+def menu_file(data: bytes, menu_bin: bytes = None) -> bytes:
+    """MENU.BIN: the image of RAM 0x80220000.. (the menu program, then the data block at
+    0x80230000), padded to whole 2048-byte sectors."""
     menu_bin = menu_bin or open(BIN, "rb").read()
+    if len(menu_bin) > DATA_ADDR - MENU_ADDR:
+        raise SystemExit("menu.bin runs into the data block")
+    if len(data) > DATA_MAX or data[:4] != MAGIC:
+        raise SystemExit("not a menu data block (data_block()), or too big")
+    img = bytearray(DATA_ADDR - MENU_ADDR)
+    img[:len(menu_bin)] = menu_bin
+    img += data
+    img += b"\0" * ((-len(img)) % 2048)
+    return bytes(img)
+
+
+def word_sum(b: bytes) -> int:
+    """The stub's check: the 32-bit sum of the little-endian words of `b`."""
+    return sum(struct.unpack(f"<{len(b) // 4}I", b[:len(b) // 4 * 4])) & 0xFFFFFFFF
+
+
+def install(exe: bytes, data: bytes, menu_bin: bytes = None, stub_bin: bytes = None):
+    """A menu-table EXE (installer.write_menu) and a data block -> (PSX.EXE, MENU.BIN bytes).
+
+    The EXE keeps its size, header and load address; only the stub's 456 bytes at 0x80300a18 and
+    the menu call at 0x8030baec change. MENU.BIN goes in the disc's root as MENU_FILE."""
+    stub = bytearray(stub_bin or open(STUB_BIN, "rb").read())
     if exe[:8] != b"PS-X EXE":
         raise SystemExit("not a PS-X EXE")
-    t_addr, t_size = struct.unpack_from("<II", exe, 0x18)
+    t_addr = struct.unpack_from("<I", exe, 0x18)[0]
     if t_addr != LOAD:
-        raise SystemExit(f"PSX.EXE loads at {t_addr:#x}, not {LOAD:#x} (already has a graphical menu?)")
+        raise SystemExit(f"PSX.EXE loads at {t_addr:#x}, not {LOAD:#x}")
     call = struct.unpack_from("<I", exe, _o(CALL_AT))[0]
     if call != jal(TEXT_MENU):
-        raise SystemExit(f"unexpected word {call:#010x} at {CALL_AT:#x} (want jal {TEXT_MENU:#x})")
-    body = bytearray(exe[0x800:])
-    struct.pack_into("<I", body, CALL_AT - LOAD, jal(MENU_ADDR))
-    pre = bytearray(LOAD - MENU_ADDR)
-    pre[:len(menu_bin)] = menu_bin
-    pre[DATA_ADDR - MENU_ADDR:DATA_ADDR - MENU_ADDR + len(data)] = data
-    hdr = bytearray(exe[:0x800])
-    struct.pack_into("<II", hdr, 0x18, MENU_ADDR, t_size + len(pre))
-    out = hdr + pre + body
-    out += b"\0" * ((-len(out)) % 2048)
-    return bytes(out)
+        raise SystemExit(f"unexpected word {call:#010x} at {CALL_AT:#x} (want jal {TEXT_MENU:#x}; "
+                         "already has a graphical menu?)")
+    if struct.unpack_from("<I", exe, _o(STUB_ADDR))[0] != STUB_FIRST_WORD:
+        raise SystemExit(f"PSX.EXE's dead jump table at {STUB_ADDR:#x} isn't the SuperDisc's")
+    if len(stub) > STUB_END - STUB_ADDR:
+        raise SystemExit("stub.bin doesn't fit")
+    image = menu_file(data, menu_bin)
+    p = stub.find(STUB_MARKER)
+    if p < 0 or p % 4:
+        raise SystemExit("stub.bin has no parameter block")
+    struct.pack_into("<II", stub, p + 4, len(image), word_sum(image))
+    path = ("/cdrom/" + MENU_FILE).encode() + b"\0"
+    stub[p + 12:p + 12 + len(path)] = path
+    out = bytearray(exe)
+    out[_o(STUB_ADDR):_o(STUB_ADDR) + len(stub)] = stub
+    struct.pack_into("<I", out, _o(CALL_AT), jal(STUB_ADDR))
+    assert len(out) == len(exe) and out[:0x800] == exe[:0x800]
+    return bytes(out), image
 
 
 def is_fancy(exe) -> bool:
-    """True if the EXE already loads at 0x80220000 (has the graphical menu)."""
-    return struct.unpack_from("<I", exe, 0x18)[0] == MENU_ADDR
+    """True if the EXE's menu call goes to the loader stub (has the graphical menu)."""
+    return struct.unpack_from("<I", exe, _o(CALL_AT))[0] == jal(STUB_ADDR)
 
 
 def main(argv):

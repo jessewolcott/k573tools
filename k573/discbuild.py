@@ -318,7 +318,7 @@ def menu_exe(menu, style="graphical", header="DDR FIX", game_ids=(), video=None)
     menu: [(title, onboard path, card path)]; style: "graphical" or "text"; header: the
     graphical menu's header line; game_ids: for each entry's banner colour and info lines;
     video: background video file/folder, "none", or None for the default (cached in
-    Source/work/menu-video-<budget>.bin). Returns the program bytes."""
+    Source/work/menu-video-<budget>.bin). Returns (the program bytes, MENU.BIN bytes or None)."""
     exe = bytearray(superdisc_exe())
     exe = installer.write_menu(exe, menu)
     # the installer opens its default image (/cdrom/IN/8G) at start-up and stops with ERROR 113
@@ -353,8 +353,18 @@ def menu_exe(menu, style="graphical", header="DDR FIX", game_ids=(), video=None)
                 if video is None:
                     os.makedirs(WORK, exist_ok=True)
                     open(cache, "wb").write(vid)
-        exe = bytearray(fancymenu.install(bytes(exe), fancymenu.data_block(table, ents, vid)))
-    return bytes(exe)
+        exe, menu_file = fancymenu.install(bytes(exe), fancymenu.data_block(table, ents, vid))
+        return exe, menu_file
+    return bytes(exe), None
+
+
+def fancymenu_file_name():
+    """The graphical menu's file in the disc's root (fancymenu.MENU_FILE)."""
+    try:
+        from . import fancymenu
+    except ImportError:
+        import fancymenu
+    return fancymenu.MENU_FILE
 
 
 def build(out_iso, game_ids, over, style="graphical", chd=True, volume="DDRFIX", header="DDR FIX",
@@ -365,9 +375,13 @@ def build(out_iso, game_ids, over, style="graphical", chd=True, volume="DDRFIX",
     out_iso: output path; game_ids, over: as for plan(); style: menu style; volume: ISO volume id;
     header: menu header; video: as for menu_exe(). Returns the dict written to the .json."""
     menu, files, report = plan(game_ids, over)
-    exe = menu_exe(menu, style, header, game_ids, video)
+    exe, menu_file = menu_exe(menu, style, header, game_ids, video)
     for n in BOOT_NAMES:
         files[n] = ("bytes", exe)
+    if menu_file:
+        # the graphical menu, read by the stub in PSX.EXE (fancymenu.py); PSX.EXE keeps the
+        # SuperDisc's own size and load address
+        files[fancymenu_file_name()] = ("bytes", menu_file)
     if any(c is None for _, _, c in menu):
         # an entry without a card image: the installer then falls back to /cdrom/CARD.DAT
         # (ERROR 151 "File not found" without it); an empty one writes nothing, as on the DVD
@@ -403,7 +417,7 @@ def size_report(game_ids, over):
     """Print the space each top-level folder takes and an estimated total against each MEDIA size
     (an estimate: identical files are counted twice here, unlike in the real build)."""
     menu, files, report = plan(game_ids, over)
-    exe_sz = 330 * 1024 + 0xE0000      # PSX.EXE plus the graphical menu's 0xE0000-byte prefix
+    exe_sz = 330 * 1024 + 0xE0000      # PSX.EXE plus MENU.BIN (at most 0xE0000 bytes)
     per = {}
     for p, src in files.items():
         top = p.split("/")[0]
