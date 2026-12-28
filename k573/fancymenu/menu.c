@@ -6,6 +6,8 @@
  * the way the text menu ends: it calls the installer's own entry-copy routine with the chosen
  * table entry, kicks the watchdog and returns. Installing is the installer's unchanged code.
  *
+ * It follows the real GPU's rules, which MAME doesn't enforce (see "Real-hardware rules" below).
+ *
  * It uses only VRAM x 320..639 for its pictures (the installer draws at x 0..319, y 0..479 and
  * keeps its font at x >= 640), the MDEC for the background video, and the installer's own
  * VSync, pad and watchdog routines.
@@ -60,27 +62,65 @@ typedef struct { u32 nframes, w, h; } Video;
 
 static u32 stage[160 * 64 / 2 + 64];   /* banner output; also a video column (1920 words) */
 
-static void gpu_wait(void) { while (!(GPUSTAT & (1u << 26))) ; }
-static void dma_wait(int c) { while (D_CHCR(c) & (1u << 24)) ; }
+/* Real-hardware rules (psx-spx, GPU "Ready Bits"; MAME models none of them):
+ * - GPUSTAT bit 26 is set only when the GPU wants a NEW command. After a command word it is
+ *   cleared until the parameters arrive, so it is waited for once per command, never between a
+ *   command's words (that deadlocked the first version on a cabinet).
+ * - GPU DMA uploads to VRAM work only during V-Blank, so pictures go up by CPU writes in FIFO
+ *   mode (GP1(04h)=1), pacing on bit 25 ("FIFO not full").
+ * - Every wait is bounded. A timeout sets `fail`, and the menu hands over to the text menu, so a
+ *   misbehaving GPU or MDEC gives Konami's menu instead of a hang and a watchdog reset. */
+#define ST_FIFO (1u << 25)    /* FIFO not full (with GP1(04h)=1) */
+#define ST_IDLE (1u << 26)    /* ready for a command word */
+#define ST_EMPTY (1u << 28)   /* write FIFO empty */
+#define SPIN 0x400000u
 
-static void gp0(u32 w) { gpu_wait(); GP0 = w; }
+static int fail;
 
-/* upload w x h 16-bit pixels (w*h/2 a multiple of 16 words) to VRAM (x, y) */
+static int stat_wait(u32 mask)
+{
+    u32 n = SPIN;
+    while ((GPUSTAT & mask) != mask) {
+        if (--n == 0) { fail = 1; return 0; }
+    }
+    return 1;
+}
+
+static void dma_wait(int c)
+{
+    u32 n = SPIN * 4;
+    while (D_CHCR(c) & (1u << 24)) {
+        if ((n & 0xffff) == 0) KICK();
+        if (--n == 0) { fail = 1; D_CHCR(c) = 0; return; }
+    }
+}
+
+/* one GP0 command of n words (at most 16, the FIFO's size), sent when the GPU is idle */
+static void cmd(const u32 *w, int n)
+{
+    int i;
+    if (fail || !stat_wait(ST_IDLE)) return;
+    for (i = 0; i < n; i++) GP0 = w[i];
+}
+
+static void cmd1(u32 a) { cmd(&a, 1); }
+
+/* upload w x h 16-bit pixels to VRAM (x, y) by CPU writes */
 static void vram_put(int x, int y, int w, int h, const void *src)
 {
-    u32 words = (u32)w * h / 2;
-    gpu_wait();
-    GP1 = 0x04000000;
-    GP0 = 0x01000000;
-    GP0 = 0xa0000000;
-    GP0 = ((u32)y << 16) | (u32)x;
-    GP0 = ((u32)h << 16) | (u32)w;
-    GP1 = 0x04000002;
-    D_MADR(2) = (u32)src;
-    D_BCR(2) = ((words / 16) << 16) | 16;
-    D_CHCR(2) = 0x01000201;
-    dma_wait(2);
-    gpu_wait();
+    const u32 *p = (const u32 *)src;
+    u32 words = ((u32)w * h + 1) / 2, i;
+    if (fail || !stat_wait(ST_IDLE | ST_EMPTY)) return;
+    GP1 = 0x04000001;                         /* DMA direction "FIFO": bit 25 = FIFO not full */
+    {
+        u32 c[4] = {0x01000000, 0xa0000000, ((u32)y << 16) | (u32)x, ((u32)h << 16) | (u32)w};
+        cmd(c, 4);
+    }
+    for (i = 0; i < words && !fail; i++) {
+        if (!stat_wait(ST_FIFO)) break;
+        GP0 = p[i];
+    }
+    stat_wait(ST_IDLE | ST_EMPTY);
 }
 
 static void mdec_send(const void *src, u32 words)
@@ -115,9 +155,10 @@ static void mdec_picture(const u16 *hw, u32 nhalf, int x, int y, int w, int h)
 {
     int col;
     u32 colwords = 16u * h / 2;
+    if (fail) return;
     MDEC0 = 0x38000000 | ((nhalf / 2) & 0xffff);
     mdec_send(hw, nhalf / 2);
-    for (col = 0; col < w / 16; col++) {
+    for (col = 0; col < w / 16 && !fail; col++) {
         mdec_recv(stage, colwords);
         vram_put(x + col * 16, y, 16, h, stage);
     }
@@ -165,29 +206,26 @@ static void sprite(const Image *im, int x, int y, u32 rgb)
     for (off = 0; off < im->w; off += 64) {
         int w = im->w - off < 64 ? im->w - off : 64;
         int tx = im->vx + off, ty = im->vy & ~255;
-        gp0(0xe1000000 | (2u << 7) | (1u << 9) | (1u << 10) | ((u32)tx / 64) | ((u32)(ty / 256) << 4));
-        gp0(0x64000000 | rgb);
-        gp0(((u32)(y & 0x7ff) << 16) | (u32)((x + off) & 0x7ff));
-        gp0(((u32)(im->vy & 255) << 8));
-        gp0(((u32)im->h << 16) | (u32)w);
+        u32 c[4] = {0x64000000 | rgb, ((u32)(y & 0x7ff) << 16) | (u32)((x + off) & 0x7ff),
+                    ((u32)(im->vy & 255) << 8), ((u32)im->h << 16) | (u32)w};
+        cmd1(0xe1000000 | (2u << 7) | (1u << 9) | (1u << 10) | ((u32)tx / 64) | ((u32)(ty / 256) << 4));
+        cmd(c, 4);
     }
 }
 
 /* a semi-transparent rectangle: mode 0 = average, 1 = add, 2 = subtract */
 static void shade(int x, int y, int w, int h, u32 rgb, int mode)
 {
-    gp0(0xe1000000 | ((u32)mode << 5) | (1u << 9) | (1u << 10));
-    gp0(0x62000000 | rgb);
-    gp0(((u32)y << 16) | (u32)x);
-    gp0(((u32)h << 16) | (u32)w);
+    u32 c[3] = {0x62000000 | rgb, ((u32)y << 16) | (u32)x, ((u32)h << 16) | (u32)w};
+    cmd1(0xe1000000 | ((u32)mode << 5) | (1u << 9) | (1u << 10));
+    cmd(c, 3);
 }
 
 static void tri(int x0, int y0, int x1, int y1, int x2, int y2, u32 rgb)
 {
-    gp0(0x20000000 | rgb);
-    gp0(((u32)(y0 & 0x7ff) << 16) | (u32)(x0 & 0x7ff));
-    gp0(((u32)(y1 & 0x7ff) << 16) | (u32)(x1 & 0x7ff));
-    gp0(((u32)(y2 & 0x7ff) << 16) | (u32)(x2 & 0x7ff));
+    u32 c[4] = {0x20000000 | rgb, ((u32)(y0 & 0x7ff) << 16) | (u32)(x0 & 0x7ff),
+                ((u32)(y1 & 0x7ff) << 16) | (u32)(x1 & 0x7ff), ((u32)(y2 & 0x7ff) << 16) | (u32)(x2 & 0x7ff)};
+    cmd(c, 4);
 }
 
 static const signed char wave[16] = {0, 1, 2, 3, 3, 3, 2, 1, 0, -1, -2, -3, -3, -3, -2, -1};
@@ -207,7 +245,11 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
     table = (const u32 *)D->table;
     V = (const Video *)D->video;
 
-    DPCR |= 0x888;
+    /* let the installer's own GPU work finish before taking the GPU over */
+    fail = 0;
+    dma_wait(2);
+    stat_wait(ST_IDLE | ST_EMPTY);
+    DPCR |= 0x88;                             /* MDEC in/out DMA (the GPU is fed by the CPU) */
     mdec_init((const u8 *)D->tables);
     image_put((const Image *)D->header);
     image_put((const Image *)D->footer);
@@ -216,6 +258,7 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
         image_put((const Image *)D->entry[i][0]);
     image_put((const Image *)D->entry[0][1]);
     image_put((const Image *)D->entry[0][2]);
+    if (fail) goto give_up;
 
     pitch = n <= 8 ? 22 : n <= 12 ? 16 : 12;
     top = 30 + (192 - pitch * n) / 2;
@@ -243,9 +286,9 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
         }
 
         /* draw into the buffer not on screen */
-        gp0(0xe3000000 | ((u32)y0 << 10));
-        gp0(0xe4000000 | ((u32)(y0 + 239) << 10) | 319);
-        gp0(0xe5000000 | ((u32)y0 << 11));
+        cmd1(0xe3000000 | ((u32)y0 << 10));
+        cmd1(0xe4000000 | ((u32)(y0 + 239) << 10) | 319);
+        cmd1(0xe5000000 | ((u32)y0 << 11));
         if (V && V->nframes) {
             if (!frame || (tick & 3) == 0) {
                 const u32 *f = (const u32 *)(V + 1);
@@ -256,9 +299,8 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
             }
             mdec_picture((const u16 *)(frame + 1), frame[0], 0, y0, 320, 240);
         } else {
-            gp0(0x02201020);
-            gp0((u32)y0 << 16);
-            gp0((240u << 16) | 320);
+            u32 c[3] = {0x02201020, (u32)y0 << 16, (240u << 16) | 320};
+            cmd(c, 3);
         }
 
         sprite((const Image *)D->header, 0, 2, 0x808080);
@@ -286,16 +328,27 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
                 sprite(c, 160 - c->w / 2, 96, 0x808080);
             }
         }
-        gpu_wait();
-        while (!(GPUSTAT & (1u << 28))) ;
+        stat_wait(ST_IDLE | ST_EMPTY);
+        if (fail) goto give_up;
         GP1 = 0x05000000 | ((u32)y0 << 10);   /* show it from the next frame */
         buf ^= 1;
         tick++;
     }
 
     /* leave the screen to the installer: its frame routine resets both buffers */
-    gpu_wait();
+    stat_wait(ST_IDLE | ST_EMPTY);
     SELECT((void *)(table + 3 * sel));
     KICK();
     return 0;
+
+give_up:
+    /* a GPU or MDEC wait timed out: stop our DMA, reset the MDEC, show the top buffer and run
+     * Konami's text menu, which sets the screen up again itself */
+    D_CHCR(0) = 0;
+    D_CHCR(1) = 0;
+    MDEC1 = 0x80000000;
+    GP1 = 0x04000000;
+    GP1 = 0x05000000;
+    KICK();
+    return TEXT_MENU(a0, a1);
 }
