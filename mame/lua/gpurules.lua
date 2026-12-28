@@ -79,7 +79,9 @@ local function on_gp0(offset, value, mask)
 end
 
 local function on_stat(offset, value, mask)
-    if owed > 0 or poly then flag("mid-command GPUSTAT read") end
+    if owed > 0 or poly then
+        flag(string.format("mid-command GPUSTAT read (owed %d%s)", owed, poly and ", poly-line" or ""))
+    end
     return value
 end
 
@@ -88,7 +90,11 @@ local function on_gp1(offset, value, mask)
 end
 
 local function on_dma2(offset, value, mask)
-    if (value & 0x01000000) ~= 0 and (value & 1) == 1 and ((value >> 9) & 3) == 1 then flag("dma-upload (block GPU DMA)") end
+    if (value & 0x01000000) ~= 0 then
+        if (value & 1) == 1 and ((value >> 9) & 3) == 1 then flag("dma-upload (block GPU DMA)") end
+        -- a DMA feeds GP0 behind the taps' back: start counting afresh
+        owed = 0; data = 0; poly = false; pending_a0 = false
+    end
 end
 
 -- the registers are reached through KUSEG (0x1f80xxxx), KSEG0 (0x9f80xxxx) and KSEG1

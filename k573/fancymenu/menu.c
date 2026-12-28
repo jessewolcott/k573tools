@@ -81,6 +81,7 @@ static int stat_wait(u32 mask)
 {
     u32 n = SPIN;
     while ((GPUSTAT & mask) != mask) {
+        if ((n & 0xffff) == 0) KICK();       /* a long wait must not let the watchdog bite */
         if (--n == 0) { fail = 1; return 0; }
     }
     return 1;
