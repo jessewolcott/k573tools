@@ -5,6 +5,13 @@ writing ISO 9660 images, the SuperDisc installer's menu (text and graphical), th
 background video, flash checksums and the flash file system, the installer-disc builder engine,
 and the MAME scripts that test a disc.
 
+<p align="center">
+  <img src="docs/images/graphical-menu.gif" width="480" alt="The graphical installer menu running in MAME: header, entry list with an animated highlight, banner and info panel over a scrolling arrow background">
+  <img src="docs/images/install-confirm.png" width="320" alt="The menu's INSTALL MIX? confirm screen">
+</p>
+<p align="center"><sub>The graphical installer menu on a DDR5thMixFix disc, captured in MAME. Every picture in it is
+drawn by <code>fancymenu.py</code>; nothing comes from Konami's data.</sub></p>
+
 There is no Konami data here, and there must never be: no game programs, flash images, disc
 images, PSX.EXE, audio, artwork or anything extracted from them. Every tool reads those from the
 user's own discs at run time (the using repo's git-ignored `Source/` folder). What is here is
@@ -71,6 +78,38 @@ instead. The menu program and its pictures are `MENU.BIN` in the disc's root. Th
 file into `0x80220000` with the installer's own `open`/`read`, checks its length, word sum and
 magic, and runs it. If any of that fails, it runs Konami's text menu, so the disc always installs.
 
+```mermaid
+flowchart TD
+    A[Power on: 573 boot ROM] -->|reads the ISO, finds /PSX.EXE| B[PSX.EXE at 0x80300000<br/>SuperDisc size, 329,728 bytes]
+    B --> C[Installer start-up<br/>mounts /cdrom, opens the default image]
+    C -->|jal 0x80300a18 at 0x8030baec| D[Loader stub<br/>open + read /cdrom/MENU.BIN]
+    D --> E{length, word sum<br/>and FMN1 magic OK?}
+    E -->|yes| F[Graphical menu<br/>0x80220000]
+    E -->|no| G[Konami's text menu<br/>0x80317c08]
+    F -->|a GPU or MDEC wait times out| G
+    F -->|START, START| H[Installer copies the chosen entry<br/>and flashes it: Konami's code]
+    G -->|START| H
+```
+
+```mermaid
+flowchart LR
+    subgraph disc["Disc root"]
+        direction TB
+        P["PSX.EXE, QSY.DXD, SSW.BXF, TSV.AXG<br/>(one shared extent)"]
+        M["MENU.BIN"]
+        I["IN/ flash images, game folders"]
+    end
+    subgraph ram["RAM while the menu runs"]
+        direction TB
+        R1["0x80220000 menu program (menu.bin)"]
+        R2["0x80230000 data block: pictures, MDEC video, tables"]
+        R3["0x80300000 PSX.EXE (installer)<br/>stub at 0x80300a18"]
+    end
+    P -->|boot ROM| R3
+    M -->|stub| R1
+    M -->|stub| R2
+```
+
 ## Real hardware rules
 
 MAME is more forgiving than a cabinet. It doesn't model the 573 watchdog, and it keeps the GPU's
@@ -85,6 +124,36 @@ parameters arrive. Code that touches hardware directly (`menu.c`, `stub.c`) foll
   350 ms). On a timeout, give up cleanly and fall back to the text menu.
 - Check every change in MAME with `gpurules.lua` and `watchdog.lua` loaded (`DDRS_EXTRA_LUA`),
   then on a cabinet. A MAME pass alone doesn't prove anything about hardware.
+- Seed the pad state before the menu loop, so a button already down (or reading as down) at
+  start isn't taken as a press.
+
+What the first menu did, and what the GPU did with it:
+
+```mermaid
+sequenceDiagram
+    participant M as menu.c (first version)
+    participant G as GPU (real hardware)
+    M->>G: wait for GPUSTAT bit 26 (idle) ... set
+    M->>G: GP0 = 0x64 (sprite command word)
+    Note over G: bit 26 cleared: waiting for the parameters
+    M->>G: wait for GPUSTAT bit 26 ... never set
+    Note over M,G: deadlock: no watchdog kick, so the 573 resets after ~350 ms
+```
+
+And now:
+
+```mermaid
+sequenceDiagram
+    participant M as menu.c (now)
+    participant G as GPU (real hardware)
+    M->>G: wait for GPUSTAT bit 26 (bounded, kicking the watchdog)
+    M->>G: GP0 = command word, then all its parameters
+    Note over G: draws, then sets bit 26 again
+    M->>G: next command
+```
+
+MAME keeps bit 26 set, so both versions pass there. `gpurules.lua` is what tells them apart:
+on the first menu it reports about 85,000 mid-command GPUSTAT reads; on the current one, none.
 
 ## Using it from a repo
 

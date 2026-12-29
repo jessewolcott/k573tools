@@ -261,6 +261,9 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
     image_put((const Image *)D->entry[0][2]);
     if (fail) goto give_up;
 
+    /* buttons already down when the menu starts (or reading as down) are not presses */
+    PAD(&prev);
+
     pitch = n <= 8 ? 22 : n <= 12 ? 16 : 12;
     top = 30 + (192 - pitch * n) / 2;
     if (top < 30) top = 30;
