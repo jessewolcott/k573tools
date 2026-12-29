@@ -16,7 +16,8 @@ stub reads MENU.BIN there with the installer's own file routines (they kick the 
 the drive works), checks its length, word sum and magic, and jumps to the menu; if anything is
 wrong it runs the original text menu, so the disc always has a working installer.
 
-The menu draws, reads the pad, and when the player confirms it calls the installer's own
+The menu draws, reads the front panel buttons from the JAMMA inputs (debounced; the 2P side's
+buttons play notes on the SPU), and when the player confirms it calls the installer's own
 entry-copy routine (0x80302010) with the chosen 12-byte table entry, as the text menu does, and
 returns. Everything after that is Konami's code. A data block with no entries makes the menu
 call the original text menu instead.

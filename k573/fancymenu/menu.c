@@ -9,8 +9,9 @@
  * It follows the real GPU's rules, which MAME doesn't enforce (see "Real-hardware rules" below).
  *
  * It uses only VRAM x 320..639 for its pictures (the installer draws at x 0..319, y 0..479 and
- * keeps its font at x >= 640), the MDEC for the background video, and the installer's own
- * VSync, pad and watchdog routines.
+ * keeps its font at x >= 640), the MDEC for the background video, the installer's own VSync and
+ * watchdog routines, the JAMMA inputs read directly (debounced here), and SPU voices 0-2 for the
+ * 2P side's sounds (SPU RAM 0x1000-0x100f).
  */
 typedef unsigned int u32;
 typedef unsigned short u16;
@@ -37,13 +38,22 @@ typedef void (*fn_p)(void *);
 typedef int (*fn_ii)(int, int);
 #define VSYNC ((fn_i)0x80319254)        /* VSync(0) */
 #define KICK ((fn_v)0x80315898)         /* watchdog */
-#define PAD ((fn_p)0x80323210)          /* reads the buttons into *arg */
 #define SELECT ((fn_p)0x80302010)       /* copies the chosen table entry */
 #define TEXT_MENU ((fn_ii)0x80317c08)   /* the original text menu */
 
-#define B_PREV 0x20
-#define B_NEXT 0x40
-#define B_START 0x80
+/* JAMMA inputs (System 573 0x1f400008, 16 bits, active low): P1 in bits 8-15, P2 in bits 0-7.
+ * Front panel buttons in each player's byte: Button 2 (menu left), Button 3 (menu right), Start.
+ * The menu reads them itself: the installer's pad routine (0x80323210) stores three halfwords,
+ * and a 4-byte buffer for it lets the third (coin/service/DIP bits) land on the next variable. */
+/* The installer reads it at 0x1f400008 (kuseg, which the R3000 passes straight through), so
+ * this does too: MAME maps the 573's own I/O only there, and its 0xbf400008 mirror reads 0. */
+#define JAMMA (*(volatile u16 *)0x1f400008)
+#define J_B2 0x20
+#define J_B3 0x40
+#define J_START 0x80
+#define J_WATCH ((J_B2 | J_B3 | J_START) * 0x0101)   /* both players */
+#define P1(b) ((u32)(b) << 8)
+#define P2(b) ((u32)(b))
 
 typedef struct {
     u16 w, h, vx, vy;
@@ -77,10 +87,53 @@ static u32 stage[160 * 64 / 2 + 64];   /* banner output; also a video column (19
 
 static int fail;
 
+/* Buttons, debounced without a timer (the installer's timers are left alone). The port is sampled
+ * many times per frame: on every GPU command and every 64 turns of a wait loop, so a short tap is
+ * caught however long a frame takes to draw. Once per frame (input_frame) a button counts as
+ * pressed after PRESS_SAMPLES down samples, and as released only after a whole frame (at least one
+ * VSync, ~17 ms) without one, so contact bounce gives one press. A button already down when the
+ * menu starts is not a press. */
+#define PRESS_SAMPLES 3
+static u8 downs[16];
+static u32 held, ticks;
+
+static void poll(void)
+{
+    u32 d = ~(u32)JAMMA & J_WATCH;
+    int b;
+    for (b = 0; d; b++, d >>= 1)
+        if ((d & 1) && downs[b] < 255) downs[b]++;
+}
+
+static void poll_tick(void)
+{
+    if ((++ticks & 63) == 0) poll();
+}
+
+static u32 input_frame(void)
+{
+    u32 press = 0, m;
+    int b;
+    poll();
+    for (b = 0; b < 16; b++) {
+        m = 1u << b;
+        if (!(J_WATCH & m)) continue;
+        if (held & m) {
+            if (downs[b] == 0) held &= ~m;
+        } else if (downs[b] >= PRESS_SAMPLES) {
+            held |= m;
+            press |= m;
+        }
+        downs[b] = 0;
+    }
+    return press;
+}
+
 static int stat_wait(u32 mask)
 {
     u32 n = SPIN;
     while ((GPUSTAT & mask) != mask) {
+        poll_tick();
         if ((n & 0xffff) == 0) KICK();       /* a long wait must not let the watchdog bite */
         if (--n == 0) { fail = 1; return 0; }
     }
@@ -91,6 +144,7 @@ static void dma_wait(int c)
 {
     u32 n = SPIN * 4;
     while (D_CHCR(c) & (1u << 24)) {
+        poll_tick();
         if ((n & 0xffff) == 0) KICK();
         if (--n == 0) { fail = 1; D_CHCR(c) = 0; return; }
     }
@@ -100,6 +154,7 @@ static void dma_wait(int c)
 static void cmd(const u32 *w, int n)
 {
     int i;
+    poll();
     if (fail || !stat_wait(ST_IDLE)) return;
     for (i = 0; i < n; i++) GP0 = w[i];
 }
@@ -118,6 +173,7 @@ static void vram_put(int x, int y, int w, int h, const void *src)
         cmd(c, 4);
     }
     for (i = 0; i < words && !fail; i++) {
+        if ((i & 255) == 0) poll();
         if (!stat_wait(ST_FIFO)) break;
         GP0 = p[i];
     }
@@ -229,6 +285,90 @@ static void tri(int x0, int y0, int x1, int y1, int x2, int y2, u32 rgb)
     cmd(c, 4);
 }
 
+/* Sounds for the 2P side's front panel buttons, on SPU voices 0-2. The sample is one 16-byte
+ * PS-ADPCM block: one cycle of a sine (28 samples, filter 0, shift 1), flagged loop start + loop
+ * end + repeat so it plays until key off. The ADSR gives a fast attack and a decay to a quiet
+ * sustain; each note is keyed off after NOTE_FRAMES frames. Every SPU wait is bounded: if one
+ * times out the menu just stays silent. The SPU control and main volume are put back on exit. */
+#define SPU(o) (*(volatile u16 *)(0xbf801c00 + (o)))
+#define SPU_V(v, o) SPU((v) * 16 + (o))
+#define SPU_CNT 0x1aa
+#define SPU_STAT 0x1ae
+#define SND_ADDR 0x1000u                 /* SPU RAM byte address of the sample */
+#define NOTE_FRAMES 10
+static const u16 sine_block[8] = {0x0701, 0x4320, 0x7765, 0x4567, 0xe023, 0xabcd, 0xa999, 0xedcb};
+static const u16 note_pitch[3] = {0x0aa2, 0x0d65, 0x0fee};   /* C6, E6, G6 */
+static int sound_ok;
+static u16 saved_cnt, saved_vl, saved_vr;
+static u8 note_left[3];
+
+static int spu_wait(u32 mask, u32 want)
+{
+    u32 n = SPIN / 16;
+    while ((SPU(SPU_STAT) & mask) != want) {
+        if ((n & 0xffff) == 0) KICK();
+        if (--n == 0) return 0;
+    }
+    return 1;
+}
+
+static void sound_init(void)
+{
+    int i, v;
+    saved_cnt = SPU(SPU_CNT);
+    saved_vl = SPU(0x180);
+    saved_vr = SPU(0x182);
+    SPU(0x18c) = 7;                              /* key off voices 0-2 */
+    SPU(SPU_CNT) = 0xc000;                       /* SPU on, unmuted, no transfer */
+    if (!spu_wait(0x3f, 0)) return;
+    SPU(0x180) = 0x3fff;                         /* main volume */
+    SPU(0x182) = 0x3fff;
+    SPU(0x190) &= ~7;                            /* voices 0-2: no pitch modulation, */
+    SPU(0x194) &= ~7;                            /* no noise, no reverb */
+    SPU(0x198) &= ~7;
+    SPU(0x1ac) = 0x0004;                         /* normal transfer */
+    SPU(0x1a6) = SND_ADDR >> 3;
+    for (i = 0; i < 8; i++) SPU(0x1a8) = sine_block[i];
+    SPU(SPU_CNT) = 0xc010;                       /* manual write */
+    if (!spu_wait(0x3f, 0x10) || !spu_wait(0x400, 0)) return;
+    SPU(SPU_CNT) = 0xc000;
+    if (!spu_wait(0x3f, 0)) return;
+    for (v = 0; v < 3; v++) {
+        SPU_V(v, 0x0) = 0x2000;                  /* volume left, right */
+        SPU_V(v, 0x2) = 0x2000;
+        SPU_V(v, 0x4) = note_pitch[v];
+        SPU_V(v, 0x6) = SND_ADDR >> 3;           /* start */
+        SPU_V(v, 0x8) = 0x00a4;                  /* attack fastest; decay shift 10; sustain level 4 */
+        SPU_V(v, 0xa) = 0xcd0c;                  /* sustain exponential down, shift 13; release shift 12 */
+        SPU_V(v, 0xe) = SND_ADDR >> 3;           /* repeat */
+    }
+    sound_ok = 1;
+}
+
+static void note_on(int v)
+{
+    if (!sound_ok) return;
+    SPU(0x188) = 1u << v;
+    note_left[v] = NOTE_FRAMES;
+}
+
+static void sound_frame(void)
+{
+    int v;
+    for (v = 0; v < 3; v++)
+        if (note_left[v] && --note_left[v] == 0) SPU(0x18c) = 1u << v;
+}
+
+static void sound_exit(void)
+{
+    if (!sound_ok) return;
+    SPU(0x18c) = 7;
+    SPU(0x180) = saved_vl;
+    SPU(0x182) = saved_vr;
+    SPU(SPU_CNT) = saved_cnt;
+    sound_ok = 0;
+}
+
 static const signed char wave[16] = {0, 1, 2, 3, 3, 3, 2, 1, 0, -1, -2, -3, -3, -3, -2, -1};
 
 __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
@@ -236,7 +376,7 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
     const Data *D = (const Data *)DATA_ADDR;
     const Video *V;
     const u32 *frame = 0;
-    u32 prev = 0, tick = 0, vf = 0;
+    u32 tick = 0, vf = 0;
     int n, sel = 0, confirm = 0, buf = 0, i, pitch, top;
     const u32 *table;
 
@@ -262,27 +402,32 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
     if (fail) goto give_up;
 
     /* buttons already down when the menu starts (or reading as down) are not presses */
-    PAD(&prev);
+    held = ~(u32)JAMMA & J_WATCH;
+    for (i = 0; i < 16; i++) downs[i] = 0;      /* samples taken while the pictures loaded */
+    sound_init();
 
     pitch = n <= 8 ? 22 : n <= 12 ? 16 : 12;
     top = 30 + (192 - pitch * n) / 2;
     if (top < 30) top = 30;
 
     for (;;) {
-        u32 pad = 0, edge;
+        u32 edge;
         int changed = 0, y0 = buf ? 240 : 0;
+        poll();
         VSYNC(0);
         KICK();
-        PAD(&pad);
-        edge = pad & ~prev;
-        prev = pad;
+        edge = input_frame();
+        sound_frame();
+        if (edge & P2(J_B2)) note_on(0);
+        if (edge & P2(J_B3)) note_on(1);
+        if (edge & P2(J_START)) note_on(2);
         if (confirm) {
-            if (edge & B_START) break;
-            if (edge & (B_PREV | B_NEXT)) confirm = 0;
+            if (edge & P1(J_START)) break;
+            if (edge & P1(J_B2 | J_B3)) confirm = 0;
         } else {
-            if (edge & B_PREV) { sel = sel ? sel - 1 : n - 1; changed = 1; }
-            if (edge & B_NEXT) { sel = sel + 1 == n ? 0 : sel + 1; changed = 1; }
-            if (edge & B_START) confirm = 1;
+            if (edge & P1(J_B2)) { sel = sel ? sel - 1 : n - 1; changed = 1; }
+            if (edge & P1(J_B3)) { sel = sel + 1 == n ? 0 : sel + 1; changed = 1; }
+            if (edge & P1(J_START)) confirm = 1;
         }
         if (changed) {
             image_put((const Image *)D->entry[sel][1]);
@@ -340,6 +485,7 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
     }
 
     /* leave the screen to the installer: its frame routine resets both buffers */
+    sound_exit();
     stat_wait(ST_IDLE | ST_EMPTY);
     SELECT((void *)(table + 3 * sel));
     KICK();
@@ -348,6 +494,7 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
 give_up:
     /* a GPU or MDEC wait timed out: stop our DMA, reset the MDEC, show the top buffer and run
      * Konami's text menu, which sets the screen up again itself */
+    sound_exit();
     D_CHCR(0) = 0;
     D_CHCR(1) = 0;
     MDEC1 = 0x80000000;

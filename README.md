@@ -124,8 +124,21 @@ parameters arrive. Code that touches hardware directly (`menu.c`, `stub.c`) foll
   350 ms). On a timeout, give up cleanly and fall back to the text menu.
 - Check every change in MAME with `gpurules.lua` and `watchdog.lua` loaded (`DDRS_EXTRA_LUA`),
   then on a cabinet. A MAME pass alone doesn't prove anything about hardware.
-- Seed the pad state before the menu loop, so a button already down (or reading as down) at
+- Read the buttons straight from the JAMMA inputs at `0x1f400008` (16 bits, active low; P1 in
+  bits 8-15, P2 in bits 0-7; Button 2, Button 3 and Start are `0x20`, `0x40` and `0x80` in each
+  byte). Use that kuseg address, as Konami's code does: MAME maps the 573's I/O only there, and
+  the `0xbf400008` mirror reads 0, which looks like every button held.
+- Sample the buttons many times per frame (on every GPU command and inside every wait loop), not
+  once per frame. A frame that decodes and uploads video by CPU writes can take much longer on a
+  cabinet than in MAME, and a tap between two reads is lost. Debounce in software: a press counts
+  after a few down samples, a release only after a whole frame with none.
+- Seed the button state before the menu loop, so a button already down (or reading as down) at
   start isn't taken as a press.
+- Don't call the installer's pad routine (`0x80323210`) with a 4-byte buffer: it stores three
+  halfwords (P1, P2, then coin, service and DIP bits).
+- The SPU feeds the cabinet speakers. The menu uses voices 0-2 and SPU RAM `0x1000-0x100f` for
+  the 2P side's button sounds, bounds every SPU wait (a timeout just means no sound), and puts the
+  SPU control and main volume back when it hands over.
 
 What the first menu did, and what the GPU did with it:
 
