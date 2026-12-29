@@ -8,7 +8,8 @@ and the MAME scripts that test a disc.
 There is no Konami data here, and there must never be: no game programs, flash images, disc
 images, PSX.EXE, audio, artwork or anything extracted from them. Every tool reads those from the
 user's own discs at run time (the using repo's git-ignored `Source/` folder). What is here is
-code, the menu program we wrote (`k573/fancymenu/menu.c` and its build, `menu.bin`), and the
+code, the programs we wrote (the menu, `k573/fancymenu/menu.c`, and its loader stub, `stub.c`,
+with their builds `menu.bin` and `stub.bin`), and the
 Press Start 2P font (SIL Open Font License, `k573/fonts/OFL.txt`).
 
 ## Layout
@@ -19,14 +20,19 @@ k573/                      Python package (Python 3; Pillow and numpy only where
                            place (Iso(path, readonly=False)); add_files and
                            pad_for_directory_reads for EXTREME-engine discs
   isowrite.py              write a fresh ISO 9660 (level 1) image from a file list (write(),
-                           optional dedup=True stores identical files once); tree() lists an image
+                           optional dedup=True stores identical files once); tree() lists an image.
+                           Names have no ";1" suffix, as on the SuperDisc DVD
   installer.py             the SuperDisc installer's mix menu in PSX.EXE: table(), write_menu(),
                            presses_for(); `installer.py list [EXE]`
-  fancymenu.py             the graphical installer menu: pictures (Pillow, numpy), data block,
-                           install() into PSX.EXE; set_header(); `compile` / `preview`
+  fancymenu.py             the graphical installer menu: pictures (Pillow, numpy), data block;
+                           install(exe, data) -> (PSX.EXE, MENU.BIN); set_header();
+                           `compile` / `preview`
   fancymenu/menu.c, menu.ld, menu.bin
-                           the menu program (MIPS, built with mipsel-none-elf-gcc; menu.bin is
-                           prebuilt so no compiler is needed)
+                           the menu program (MIPS, built with mipsel-none-elf-gcc; the .bin files
+                           are prebuilt so no compiler is needed)
+  fancymenu/stub.c, stub.ld, stub.bin
+                           the 456-byte loader stub inside PSX.EXE that reads MENU.BIN and runs
+                           the menu, or the text menu if anything is wrong
   fonts/                   Press Start 2P + OFL.txt (used by fancymenu)
   mdecvid.py               the menu's background video as PlayStation MDEC data (numpy;
                            ffmpeg for video files)
@@ -49,9 +55,36 @@ mame/lua/
                            DDRFIX_STOP, DDRFIX_EVERY, DDRFIX_TEST_HOLD); used by disctest.py
   watchdog.lua             log gaps between 573 watchdog kicks longer than the hardware allows
                            (load with DDRS_EXTRA_LUA under install.lua)
+  gpurules.lua             flag GPU use that MAME accepts but real hardware doesn't: GPUSTAT
+                           reads in the middle of a GP0 command, block GPU DMA uploads. Lines
+                           marked OURS are in the graphical menu and must stay empty
 ```
 
 Each module's docstring has the details.
+
+## The graphical menu on a disc
+
+PSX.EXE keeps the SuperDisc DVD's exact size and load address (329,728 bytes at `0x80300000`).
+`fancymenu.install` changes two things inside it: the loader stub goes into a dead printf jump
+table at `0x80300a18`, and the installer's call to its text menu (`0x8030baec`) calls the stub
+instead. The menu program and its pictures are `MENU.BIN` in the disc's root. The stub reads that
+file into `0x80220000` with the installer's own `open`/`read`, checks its length, word sum and
+magic, and runs it. If any of that fails, it runs Konami's text menu, so the disc always installs.
+
+## Real hardware rules
+
+MAME is more forgiving than a cabinet. It doesn't model the 573 watchdog, and it keeps the GPU's
+ready bits set. The first graphical menu passed every MAME test and hung on a real cabinet: it
+waited for GPUSTAT bit 26 between a command's words, and the real GPU clears that bit until the
+parameters arrive. Code that touches hardware directly (`menu.c`, `stub.c`) follows these rules:
+
+- Send each GP0 command whole after one wait for bit 26 (the FIFO holds 16 words).
+- Upload to VRAM by CPU writes in FIFO mode, pacing on bit 25. GPU DMA uploads work only in
+  V-Blank.
+- Bound every wait, and clear the watchdog during long ones (it resets the machine after about
+  350 ms). On a timeout, give up cleanly and fall back to the text menu.
+- Check every change in MAME with `gpurules.lua` and `watchdog.lua` loaded (`DDRS_EXTRA_LUA`),
+  then on a cabinet. A MAME pass alone doesn't prove anything about hardware.
 
 ## Using it from a repo
 
