@@ -85,7 +85,10 @@ BANNER = (144, 64)
 INFO = (144, 60)
 CONFIRM = (224, 48)
 VRAM = {"header": (320, 0), "footer": (320, 24), "titles": (320, 40), "banner": (320, 256),
-        "info": (320, 320), "confirm": (320, 384)}
+        "info": (320, 320), "confirm": (320, 384), "font": (320, 440)}
+TEST_MAGIC = b"TST1"
+TEST_TITLE = "TEST MODE"
+FPGA_FILE = "data/fpga/fpga_mp3.bin"        # the digital I/O board's FPGA bitstream (in the flash)
 
 HIGHLIGHT_RGB = 0x20                         # blue part of the row highlight
 ACCENT_RGB = 0x30d0ff                        # the bobbing arrow (BGR: yellow-ish)
@@ -365,11 +368,52 @@ def _image(blob, px: np.ndarray, vx, vy, kind=0, mdec=None):
     return blob.add(struct.pack("<HHHHII", w, h, vx, vy, kind, len(data)) + data)
 
 
-def data_block(table_addr, entries, video=None):
+def font_atlas():
+    """The test mode's 8x8 font: ASCII 32-95 in Press Start 2P, 8 to a row, white, 64 x 64."""
+    im = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    f = _font(8)
+    for c in range(32, 96):
+        i = c - 32
+        d.text(((i % 8) * 8, (i // 8) * 8), chr(c), font=f, fill=(255, 255, 255, 255))
+    return im
+
+
+def test_entry():
+    """The TEST MODE menu entry (title, banner, info)."""
+    return {"title": TEST_TITLE, "banner": plain_banner(TEST_TITLE, (120, 40, 40)),
+            "info": [("sound", "TOPS / SUBS"), ("input", "PAD SENSORS"), ("lights", "EVERY LAMP"),
+                     ("dip", "SW1 = BOOT")]}
+
+
+def fpga_bitstream(images):
+    """The FPGA bitstream (FPGA_FILE) from the first of `images` (onboard flash images: bytes or
+    paths) that has it stored plainly, or None. Every DDR mix with the digital I/O board ships
+    the same file; the test mode needs it to drive the FPGA's lamps and the stage."""
+    try:
+        from . import ddrfs
+    except ImportError:
+        import ddrfs
+    for img in images:
+        try:
+            fs = ddrfs.FlashFS(img, b"")
+            e = fs.entry(FPGA_FILE)
+            if e and e[1] == 0 and e[2] == 0 and 10000 < e[3] < 200000:
+                return fs.raw(FPGA_FILE)
+        except Exception:  # noqa: BLE001  (a card image or anything else without the table)
+            continue
+    return None
+
+
+def data_block(table_addr, entries, video=None, test=None):
     """entries: [{"title": str, "banner": PIL image (BANNER), "info": [(label, value)]}].
-    video: mdecvid.encode_frames blob or None. -> bytes placed at DATA_ADDR."""
+    video: mdecvid.encode_frames blob or None. test: None for no test mode, else
+    {"fpga": bitstream bytes or None}: adds the TEST MODE entry after the others (the menu runs
+    its hardware test mode for it, and at boot with DIP switch 1 on). -> bytes placed at DATA_ADDR."""
+    if test is not None:
+        entries = list(entries) + [test_entry()]
     if not 1 <= len(entries) <= 16:
-        raise SystemExit("the graphical menu takes 1-16 entries")
+        raise SystemExit("the graphical menu takes 1-16 entries" + (" (TEST MODE included)" if test else ""))
     blob = _Blob()
     blob.add(b"\0" * (12 * 4 + 16 * 12))     # the header, filled in below
     tables = blob.add(mdecvid.tables_blob())
@@ -388,11 +432,17 @@ def data_block(table_addr, entries, video=None):
         inf = _image(blob, to16(info_picture(e["info"])), *VRAM["info"])
         ents.append((t, b, inf))
     vid = blob.add(video) if video else 0
+    tst = 0
+    if test is not None:
+        font = _image(blob, to16(font_atlas()), *VRAM["font"])
+        fpga = test.get("fpga") or b""
+        fp = blob.add(fpga) if fpga else 0
+        tst = blob.add(TEST_MAGIC + struct.pack("<4I", len(entries) - 1, font, fp, len(fpga)))
     if len(blob.b) > DATA_MAX:
         raise SystemExit(f"menu data is {len(blob.b)} bytes; the room is {DATA_MAX} "
                          f"(use a shorter background video)")
     head = MAGIC + struct.pack("<11I", len(entries), table_addr, 0, header, footer, confirm, vid, tables,
-                               HIGHLIGHT_RGB, ACCENT_RGB, 0)
+                               HIGHLIGHT_RGB, ACCENT_RGB, tst)
     for k in range(16):
         head += struct.pack("<3I", *(ents[k] if k < len(ents) else (0, 0, 0)))
     blob.b[:len(head)] = head

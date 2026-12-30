@@ -312,11 +312,12 @@ def _size(src):
     return src[3] if src[0] == "iso" else os.path.getsize(src[1]) if src[0] == "file" else len(src[1])
 
 
-def menu_exe(menu, style="graphical", header="DDR FIX", game_ids=(), video=None):
+def menu_exe(menu, style="graphical", header="DDR FIX", game_ids=(), video=None, fpga=None):
     """The installer PSX.EXE with our menu written in.
 
     menu: [(title, onboard path, card path)]; style: "graphical" or "text"; header: the
     graphical menu's header line; game_ids: for each entry's banner colour and info lines;
+    fpga: the FPGA bitstream for the test mode (fancymenu.fpga_bitstream), or None.
     video: background video file/folder, "none", or None for the default (cached in
     Source/work/menu-video-<budget>.bin). Returns (the program bytes, MENU.BIN bytes or None)."""
     exe = bytearray(superdisc_exe())
@@ -340,7 +341,8 @@ def menu_exe(menu, style="graphical", header="DDR FIX", game_ids=(), video=None)
             ents.append({"title": title, "banner": fancymenu.plain_banner(title, BANNER_RGB.get(gid, (40, 60, 140))),
                          "info": [("engine", g["engine"]), ("ver", g["version"])]})
         table = fancymenu.table_address(exe)
-        room = fancymenu.DATA_MAX - len(fancymenu.data_block(table, ents)) - 4096
+        test = {"fpga": fpga}         # the hardware test mode (fancymenu.data_block)
+        room = fancymenu.DATA_MAX - len(fancymenu.data_block(table, ents, None, test)) - 4096
         vid = None
         if video != "none":
             budget = min(room, 600 * 1024)
@@ -353,7 +355,7 @@ def menu_exe(menu, style="graphical", header="DDR FIX", game_ids=(), video=None)
                 if video is None:
                     os.makedirs(WORK, exist_ok=True)
                     open(cache, "wb").write(vid)
-        exe, menu_file = fancymenu.install(bytes(exe), fancymenu.data_block(table, ents, vid))
+        exe, menu_file = fancymenu.install(bytes(exe), fancymenu.data_block(table, ents, vid, test))
         return exe, menu_file
     return bytes(exe), None
 
@@ -375,7 +377,15 @@ def build(out_iso, game_ids, over, style="graphical", chd=True, volume="DDRFIX",
     out_iso: output path; game_ids, over: as for plan(); style: menu style; volume: ISO volume id;
     header: menu header; video: as for menu_exe(). Returns the dict written to the .json."""
     menu, files, report = plan(game_ids, over)
-    exe, menu_file = menu_exe(menu, style, header, game_ids, video)
+    fpga = None
+    if style == "graphical":
+        try:
+            from . import fancymenu
+        except ImportError:
+            import fancymenu
+        fpga = fancymenu.fpga_bitstream(src[1] for p, src in files.items()
+                                        if p.startswith("IN/") and src[0] == "bytes")
+    exe, menu_file = menu_exe(menu, style, header, game_ids, video, fpga)
     for n in BOOT_NAMES:
         files[n] = ("bytes", exe)
     if menu_file:

@@ -110,6 +110,38 @@ flowchart LR
     M -->|stub| R2
 ```
 
+## Test mode
+
+Every graphical menu ends with a **TEST MODE** entry: a hardware check for the cabinet, run
+from the disc. Pick it like a mix (it starts at once, without the confirm screen), or switch
+**DIP switch 1 on** and the menu starts in it. Holding 1P Start for a second goes back to the
+menu. The code is `fancymenu/test.c`, compiled into `menu.bin`.
+
+| Page (1P L/R) | What it does (2P buttons) |
+|---|---|
+| SOUND | Hold 2P L / R for the left / right channel; both = stereo. 2P Start cycles HIGH (a C6-E6-G6 chord for the top speakers), LOW (a 40 Hz sine for the subwoofers) and BOTH. A wireframe cabinet shades the speakers being driven. |
+| INPUT | Both pads. A panel fills when its arrow reads pressed; its four dots are its four sensors, read from the stage as the game's I/O check reads them. Also the front-panel buttons and whether each stage answered. 2P Start turns the sensor scan off and on. |
+| LIGHTS | 2P L / R steps through the 15 lamps one at a time on the wireframe cabinet (foot panels, start buttons, the four body lamps, the bass neon), then ALL ON. |
+
+How it drives the hardware, following the game's own routines:
+- **The digital I/O board's FPGA** carries the 1P foot lamps, the stage lines and the bass neon
+  (`0x1f6400e0..e6`). On entry the menu configures it with the game's bitstream
+  (`data/fpga/fpga_mp3.bin`, 41,337 bytes, the same in every mix). The disc builders copy it
+  out of an onboard image going on the disc into the data block (`fancymenu.fpga_bitstream`).
+  The CPLD lamps (`0xfa`, `0xfc`, `0xfe`) work without it.
+- **Sensors** use the stage's serial protocol (`0xc90`, then a read or init command) on both
+  stages in lockstep. Steps are 1.15 ms apart on root counter 1. A scan and the re-init after
+  it take about 130 ms, so the INPUT page updates about seven times a second.
+- **Sound** turns on the amplifier and SPU DAC (`0x1f400000` bits 5 and 7) and plays SPU voices
+  0-3. The normal menu now does this too, so the 2P button notes reach the speakers.
+- Every wait is bounded and kicks the watchdog. Without a digital I/O board, or if the FPGA
+  upload fails, the left column says so and the pages use what works.
+
+In MAME (`tools/mame/lua/testmode.lua` in DDRShine) lamps, sound and arrows behave as expected.
+MAME's stage model forces RIGHT (and, while an arrow is held, the echo bits) during any
+transfer, so there RIGHT's sensors read as stepped on and a held arrow gives "NO REPLY". The
+game's I/O check shows the same in MAME; the real stage is the test.
+
 ## Real hardware rules
 
 MAME is more forgiving than a cabinet. It doesn't model the 573 watchdog, and it keeps the GPU's

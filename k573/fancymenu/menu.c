@@ -11,7 +11,11 @@
  * It uses only VRAM x 320..639 for its pictures (the installer draws at x 0..319, y 0..479 and
  * keeps its font at x >= 640), the MDEC for the background video, the installer's own VSync and
  * watchdog routines, the JAMMA inputs read directly (debounced here), and SPU voices 0-2 for the
- * 2P side's sounds (SPU RAM 0x1000-0x100f).
+ * 2P side's sounds (SPU RAM 0x1000-0x100f; voices 0-3 in the test mode).
+ *
+ * With a TEST MODE entry in the data block (Data.reserved -> TestData) the menu also holds the
+ * hardware test mode (test.c): picked like a mix, or entered at once when DIP switch 1 is on.
+ * It returns to the menu.
  */
 typedef unsigned int u32;
 typedef unsigned short u16;
@@ -299,6 +303,7 @@ static void tri(int x0, int y0, int x1, int y1, int x2, int y2, u32 rgb)
 static const u16 sine_block[8] = {0x0701, 0x4320, 0x7765, 0x4567, 0xe023, 0xabcd, 0xa999, 0xedcb};
 static const u16 note_pitch[3] = {0x0aa2, 0x0d65, 0x0fee};   /* C6, E6, G6 */
 static int sound_ok;
+static void menu_voices(void);
 static u16 saved_cnt, saved_vl, saved_vr;
 static u8 note_left[3];
 
@@ -314,7 +319,7 @@ static int spu_wait(u32 mask, u32 want)
 
 static void sound_init(void)
 {
-    int i, v;
+    int i;
     saved_cnt = SPU(SPU_CNT);
     saved_vl = SPU(0x180);
     saved_vr = SPU(0x182);
@@ -333,6 +338,18 @@ static void sound_init(void)
     if (!spu_wait(0x3f, 0x10) || !spu_wait(0x400, 0)) return;
     SPU(SPU_CNT) = 0xc000;
     if (!spu_wait(0x3f, 0)) return;
+    /* amplifier and SPU DAC on (0x1f400000 bits 5 and 7; bit 8 keeps the JVS MCU out of reset),
+     * as the game does; the other bits are kept (the game reads this register back too) */
+    *(volatile u16 *)0x1f400000 = (u16)((*(volatile u16 *)0x1f400000 & 0xff1f) | 0x01a0);
+    sound_ok = 1;
+    menu_voices();
+}
+
+static void menu_voices(void)
+{
+    int v;
+    if (!sound_ok) return;
+    SPU(0x18c) = 0xf;
     for (v = 0; v < 3; v++) {
         SPU_V(v, 0x0) = 0x2000;                  /* volume left, right */
         SPU_V(v, 0x2) = 0x2000;
@@ -341,8 +358,8 @@ static void sound_init(void)
         SPU_V(v, 0x8) = 0x00a4;                  /* attack fastest; decay shift 10; sustain level 4 */
         SPU_V(v, 0xa) = 0xcd0c;                  /* sustain exponential down, shift 13; release shift 12 */
         SPU_V(v, 0xe) = SND_ADDR >> 3;           /* repeat */
+        note_left[v] = 0;
     }
-    sound_ok = 1;
 }
 
 static void note_on(int v)
@@ -362,12 +379,14 @@ static void sound_frame(void)
 static void sound_exit(void)
 {
     if (!sound_ok) return;
-    SPU(0x18c) = 7;
+    SPU(0x18c) = 0xf;
     SPU(0x180) = saved_vl;
     SPU(0x182) = saved_vr;
     SPU(SPU_CNT) = saved_cnt;
     sound_ok = 0;
 }
+
+#include "test.c"
 
 static const signed char wave[16] = {0, 1, 2, 3, 3, 3, 2, 1, 0, -1, -2, -3, -3, -3, -2, -1};
 
@@ -377,14 +396,17 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
     const Video *V;
     const u32 *frame = 0;
     u32 tick = 0, vf = 0;
-    int n, sel = 0, confirm = 0, buf = 0, i, pitch, top;
+    int n, sel = 0, confirm = 0, buf = 0, i, pitch, top, test_at = -1;
     const u32 *table;
+    const TestData *T;
 
     if (D->magic != MAGIC || D->count == 0 || D->count > 16)
         return TEXT_MENU(a0, a1);
     n = (int)D->count;
     table = (const u32 *)D->table;
     V = (const Video *)D->video;
+    T = (const TestData *)D->reserved;
+    if (T && T->magic == TEST_MAGIC && T->index < D->count) test_at = (int)T->index;
 
     /* let the installer's own GPU work finish before taking the GPU over */
     fail = 0;
@@ -405,6 +427,16 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
     held = ~(u32)JAMMA & J_WATCH;
     for (i = 0; i < 16; i++) downs[i] = 0;      /* samples taken while the pictures loaded */
     sound_init();
+
+    /* DIP switch 1 on (0x1f400004 bit 0 low): straight into the test mode */
+    if ((*(volatile u16 *)0x1f400004 & 1) == 0 && test_at >= 0) {
+        test_mode(D);
+        menu_voices();
+        if (fail) goto give_up;
+        sel = test_at;
+        image_put((const Image *)D->entry[sel][1]);
+        image_put((const Image *)D->entry[sel][2]);
+    }
 
     pitch = n <= 8 ? 22 : n <= 12 ? 16 : 12;
     top = 30 + (192 - pitch * n) / 2;
@@ -427,7 +459,11 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
         } else {
             if (edge & P1(J_B2)) { sel = sel ? sel - 1 : n - 1; changed = 1; }
             if (edge & P1(J_B3)) { sel = sel + 1 == n ? 0 : sel + 1; changed = 1; }
-            if (edge & P1(J_START)) confirm = 1;
+            if ((edge & P1(J_START)) && sel == test_at) {
+                test_mode(D);
+                menu_voices();
+                if (fail) goto give_up;
+            } else if (edge & P1(J_START)) confirm = 1;
         }
         if (changed) {
             image_put((const Image *)D->entry[sel][1]);
