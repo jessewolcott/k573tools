@@ -9,7 +9,7 @@
  * It follows the real GPU's rules, which MAME doesn't enforce (see "Real-hardware rules" below).
  *
  * It uses only VRAM x 320..639 for its pictures (the installer draws at x 0..319, y 0..479 and
- * keeps its font at x >= 640), the MDEC for the background video, the installer's own VSync and
+ * keeps its font at x >= 640), the MDEC for the background video, the installer's VBlank count and
  * watchdog routines, the JAMMA inputs read directly (debounced here), and SPU voices 0-2 for the
  * 2P side's sounds (SPU RAM 0x1000-0x100f; voices 0-3 in the test mode).
  *
@@ -40,7 +40,10 @@ typedef void (*fn_v)(void);
 typedef int (*fn_i)(int);
 typedef void (*fn_p)(void *);
 typedef int (*fn_ii)(int, int);
-#define VSYNC ((fn_i)0x80319254)        /* VSync(0) */
+/* The installer's VBlank count, bumped by its interrupt handler (0x8031d15c); its PsyQ VSync
+ * (0x8031c6c8) waits on this too. (0x80319254, once used here as VSync, is DrawSync: it does
+ * not wait for the frame.) */
+#define VCOUNT (*(volatile u32 *)0x8034efec)
 #define KICK ((fn_v)0x80315898)         /* watchdog */
 #define SELECT ((fn_p)0x80302010)       /* copies the chosen table entry */
 #define TEXT_MENU ((fn_ii)0x80317c08)   /* the original text menu */
@@ -142,6 +145,17 @@ static int stat_wait(u32 mask)
         if (--n == 0) { fail = 1; return 0; }
     }
     return 1;
+}
+
+/* wait for the next VBlank: the count changing, bounded (~30 ms, about two frames) so a stopped
+ * count can't hang the menu */
+static void vsync_wait(void)
+{
+    u32 v = VCOUNT, n = 0x10000;
+    while (VCOUNT == v && --n) {
+        poll_tick();
+        if ((n & 0x3fff) == 0) KICK();
+    }
 }
 
 static void dma_wait(int c)
@@ -389,6 +403,53 @@ static void sound_exit(void)
 #include "test.c"
 #include "boot.c"
 
+/* The default background (no video in the data block): the DDR SHINE sunburst of the 700A01
+ * boot screen (github.com/jessewolcott/700a01, boot-art/ddrshine/anim.c): 12 Gouraud-shaded rays
+ * turning round (160, 135) on dark blue, pulsing gently at 120 BPM. */
+#define COL_BG 0x20040b         /* BGR: 0b0420 */
+#define COL_RAY_IN 0x68142e     /* 2e1468 */
+#define COL_RAY_OUT 0x3f0a1a    /* 1a0a3f */
+static const short qsin[65] = {0,101,201,301,401,501,601,700,799,897,995,1092,1189,1285,1380,1474,1567,1660,1751,1842,1931,2019,2106,2191,2276,2359,2440,2520,2598,2675,2751,2824,2896,2967,3035,3102,3166,3229,3290,3349,3406,3461,3513,3564,3612,3659,3703,3745,3784,3822,3857,3889,3920,3948,3973,3996,4017,4036,4052,4065,4076,4085,4091,4095,4096};
+
+static int sin_(int a)
+{
+    int i = (a >> 8) & 255, q = i >> 6, j = i & 63;
+    int v = (q & 1) ? qsin[64 - j] : qsin[j];
+    return (q & 2) ? -v : v;
+}
+
+static u32 scale_rgb(u32 c, int k)
+{
+    u32 r = (c & 0xff) * k >> 8, g = ((c >> 8) & 0xff) * k >> 8, b = ((c >> 16) & 0xff) * k >> 8;
+    if (r > 255) r = 255;
+    if (g > 255) g = 255;
+    if (b > 255) b = 255;
+    return r | (g << 8) | (b << 16);
+}
+
+static void sunburst(int y0, u32 tick)
+{
+    int i, beat = (int)(tick % 30), glow;
+    u32 in, out;
+    beat = beat < 10 ? 10 - beat : 0;
+    glow = 256 + beat * 10;
+    in = scale_rgb(COL_RAY_IN, glow);
+    out = scale_rgb(COL_RAY_OUT, glow);
+    {
+        u32 c[3] = {0x02000000 | COL_BG, (u32)y0 << 16, (240u << 16) | 320};
+        cmd(c, 3);
+    }
+    for (i = 0; i < 12; i++) {
+        int a = (int)(tick * 90) + i * 65536 / 12, b = a + 2300;
+        int x1 = 160 + (sin_(a + 16384) * 225 >> 12), y1 = 135 + (sin_(a) * 225 >> 12);
+        int x2 = 160 + (sin_(b + 16384) * 225 >> 12), y2 = 135 + (sin_(b) * 225 >> 12);
+        u32 c[6] = {0x30000000 | in, (135u << 16) | 160,
+                    out, ((u32)(y1 & 0x7ff) << 16) | (u32)(x1 & 0x7ff),
+                    out, ((u32)(y2 & 0x7ff) << 16) | (u32)(x2 & 0x7ff)};
+        cmd(c, 6);
+    }
+}
+
 static const signed char wave[16] = {0, 1, 2, 3, 3, 3, 2, 1, 0, -1, -2, -3, -3, -3, -2, -1};
 
 __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
@@ -456,7 +517,7 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
         u32 edge;
         int changed = 0, y0 = buf ? 240 : 0;
         poll();
-        VSYNC(0);
+        vsync_wait();
         KICK();
         edge = input_frame();
         sound_frame();
@@ -497,8 +558,7 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
             }
             mdec_picture((const u16 *)(vframe + 1), vframe[0], 0, y0, 320, 240);
         } else {
-            u32 c[3] = {0x02201020, (u32)y0 << 16, (240u << 16) | 320};
-            cmd(c, 3);
+            sunburst(y0, tick);
         }
 
         sprite((const Image *)D->header, 0, 2, 0x808080);
@@ -507,7 +567,7 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
         {
             int ry = top + sel * pitch + (pitch - 12) / 2 - 1;
             u32 g = 0x40 + (u32)(wave[(tick >> 1) & 15] + 3) * 8;
-            shade(6, ry - 1, 146, 15, (g << 16) | (g << 8) | (D->highlight_rgb & 0xff), 1);
+            shade(6, ry - 1, 146, 15, scale_rgb(D->highlight_rgb, (int)g * 2), 1);   /* pulsing */
             tri(8 + wave[tick & 15] / 2, ry + 2, 8 + wave[tick & 15] / 2, ry + 12,
                 14 + wave[tick & 15] / 2, ry + 7, D->accent_rgb);
         }

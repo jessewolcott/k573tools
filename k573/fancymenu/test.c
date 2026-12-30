@@ -58,9 +58,9 @@ static void io_gap(void)
 static void rc_setup(void)
 {
     u32 a, b, d;
-    VSYNC(0);
+    vsync_wait();
     a = RC1_VAL & 0xffff;
-    VSYNC(0);
+    vsync_wait();
     b = RC1_VAL & 0xffff;
     d = (b - a) & 0xffff;
     rc_set = 0;
@@ -663,7 +663,7 @@ static int test_mode(const Data *D)
         u32 edge, down = ~(u32)JAMMA & 0xffff;
         int y0 = buf ? 240 : 0, left, right;
         poll();
-        VSYNC(0);
+        vsync_wait();
         KICK();
         edge = input_frame();
 

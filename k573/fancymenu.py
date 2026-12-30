@@ -92,8 +92,15 @@ BOOT_TITLE = "BOOT INSTALLED"
 NO_ENTRY = 0xFFFFFFFF
 FPGA_FILE = "data/fpga/fpga_mp3.bin"        # the digital I/O board's FPGA bitstream (in the flash)
 
-HIGHLIGHT_RGB = 0x20                         # blue part of the row highlight
-ACCENT_RGB = 0x30d0ff                        # the bobbing arrow (BGR: yellow-ish)
+# The DDR SHINE look (the 700A01 boot screen's colours): the menu draws a turning purple
+# sunburst when there is no background video, a pulsing hot-pink row highlight, a yellow arrow.
+HOT = [(0, (255, 243, 107)), (.45, (255, 154, 31)), (1, (255, 46, 136))]   # "DDR": yellow-orange-pink
+ICE = [(0, (255, 255, 255)), (.5, (191, 246, 255)), (1, (39, 200, 255))]   # "SHINE": white-cyan
+INK = (20, 8, 46)
+PINK, CYAN, YELLOW = (255, 46, 136), (39, 200, 255), (255, 243, 107)
+HIGHLIGHT_RGB = 0x882eff                     # BGR of PINK (the menu pulses it)
+ACCENT_RGB = 0x6bf3ff                        # BGR of YELLOW: the bobbing arrow
+ART = os.path.join(os.path.dirname(os.path.abspath(__file__)), "art")   # ddr.png, shine.png (MIT, 700a01)
 
 
 def jal(target):
@@ -214,28 +221,78 @@ def set_header(name, sub="INSTALLER"):
     HEADER_NAME, HEADER_SUB = name.upper(), sub.upper()
 
 
+def _ramp(stops, t):
+    for (a, ca), (b, cb) in zip(stops, stops[1:]):
+        if t <= b:
+            f = max(0, (t - a) / (b - a))
+            return tuple(round(x + (y - x) * f) for x, y in zip(ca, cb))
+    return stops[-1][1]
+
+
+def _gradient_text(text, font, stops, outline=INK):
+    """Text filled with a top-to-bottom colour ramp, outlined in INK with a drop shadow."""
+    d0 = ImageDraw.Draw(Image.new("L", (1, 1)))
+    w, h = int(d0.textlength(text, font=font)) + 4, font.size + 4
+    mask = Image.new("L", (w, h))
+    ImageDraw.Draw(mask).text((1, 1), text, font=font, fill=255)
+    fill = Image.new("RGBA", (w, h))
+    for y in range(h):
+        ImageDraw.Draw(fill).line([(0, y), (w, y)], fill=_ramp(stops, max(0, y - 1) / font.size) + (255,))
+    out = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    edge = mask.filter(ImageFilter.MaxFilter(3))
+    out.paste(Image.new("RGBA", (w, h), outline + (255,)), (1, 1), edge)
+    out.paste(Image.new("RGBA", (w, h), outline + (255,)), (0, 0), edge)
+    out.paste(fill, (0, 0), mask)
+    return out
+
+
+def _logo(height):
+    """The DDR SHINE logo layers (art/ddr.png over art/shine.png) side by side, `height` tall,
+    or None if the art is missing."""
+    try:
+        ddr = Image.open(os.path.join(ART, "ddr.png")).convert("RGBA")
+        shine = Image.open(os.path.join(ART, "shine.png")).convert("RGBA")
+    except OSError:
+        return None
+    ddr = ddr.resize((round(ddr.width * height / ddr.height), height), Image.LANCZOS)
+    sh = round(height * .8)
+    shine = shine.resize((round(shine.width * sh / shine.height), sh), Image.LANCZOS)
+    im = Image.new("RGBA", (ddr.width + shine.width - 2, height), (0, 0, 0, 0))
+    im.alpha_composite(ddr, (0, 0))
+    im.alpha_composite(shine, (ddr.width - 2, height - sh))
+    return im
+
+
 def header_picture():
-    """The 320x24 header picture: HEADER_NAME with a glow, HEADER_SUB, and a rule."""
+    """The 320x24 header picture: the DDR SHINE logo (or HEADER_NAME in its colours when
+    set_header() changed it), HEADER_SUB in yellow, and a pink-to-cyan rule."""
     im = Image.new("RGBA", (320, 24), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
-    big, small = _font(15), _font(9)
-    glow = Image.new("RGBA", im.size, (0, 0, 0, 0))
-    ImageDraw.Draw(glow).text((9, 3), HEADER_NAME, font=big, fill=(80, 200, 255, 255))
-    im.alpha_composite(glow.filter(ImageFilter.GaussianBlur(1.5)))
-    d.text((9, 3), HEADER_NAME, font=big, fill=(255, 255, 255, 255))
-    x = 10 + d.textlength(HEADER_NAME, font=big) + 8
-    d.text((x, 11), HEADER_SUB, font=small, fill=(255, 220, 90, 255))
-    d.line([(8, 22), (312, 22)], fill=(80, 200, 255, 255))
+    logo = _logo(22) if HEADER_NAME.replace(" ", "") == "DDRSHINE" else None
+    if logo is None:
+        logo = _gradient_text(HEADER_NAME, _font(16), HOT)
+    im.alpha_composite(logo, (8, max(0, 21 - logo.height)))
+    x = 8 + logo.width + 6
+    sub = _gradient_text(HEADER_SUB, _font(8), [(0, YELLOW), (1, (255, 154, 31))])
+    im.alpha_composite(sub, (x, 21 - sub.height))
+    for i in range(8, 313):
+        d.point((i, 22), fill=_ramp([(0, PINK), (1, CYAN)], (i - 8) / 304) + (255,))
     return im
 
 
 def footer_picture():
-    """The 320x16 footer picture with the control hints."""
+    """The 320x16 footer picture with the control hints (worded for every kind of entry)."""
     im = Image.new("RGBA", (320, 16), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
     f = _font(9)
-    d.text((10, 4), "1P L/R = SELECT", font=f, fill=(220, 220, 220, 255))
-    d.text((310 - d.textlength("1P START = INSTALL", font=f), 4), "1P START = INSTALL", font=f, fill=(255, 220, 90, 255))
+    for i in range(8, 313):
+        d.point((i, 1), fill=_ramp([(0, CYAN), (1, PINK)], (i - 8) / 304) + (255,))
+    d.text((11, 6), "1P L/R = SELECT", font=f, fill=INK + (255,))
+    d.text((10, 5), "1P L/R = SELECT", font=f, fill=(220, 236, 255, 255))
+    s = "1P START = GO"
+    x = 310 - d.textlength(s, font=f)
+    d.text((x + 1, 6), s, font=f, fill=INK + (255,))
+    d.text((x, 5), s, font=f, fill=YELLOW + (255,))
     return im
 
 
@@ -244,13 +301,13 @@ def confirm_picture():
     im = Image.new("RGBA", CONFIRM, (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
     # an opaque panel, so the question doesn't sit on top of the menu text
-    d.rectangle([0, 0, CONFIRM[0] - 1, CONFIRM[1] - 1], fill=(12, 14, 40, 255), outline=(80, 200, 255, 255))
-    d.rectangle([2, 2, CONFIRM[0] - 3, CONFIRM[1] - 3], outline=(30, 60, 110, 255))
-    d.text((CONFIRM[0] // 2 - d.textlength("INSTALL MIX?", font=_font(16)) // 2, 6),
-           "INSTALL MIX?", font=_font(16), fill=(255, 255, 255, 255))
+    d.rectangle([0, 0, CONFIRM[0] - 1, CONFIRM[1] - 1], fill=INK + (255,), outline=PINK + (255,))
+    d.rectangle([2, 2, CONFIRM[0] - 3, CONFIRM[1] - 3], outline=(46, 20, 104, 255))
+    q = _gradient_text("INSTALL MIX?", _font(16), ICE)
+    im.alpha_composite(q, (CONFIRM[0] // 2 - q.width // 2, 5))
     s = "START=YES   L/R=BACK"
-    d.text((CONFIRM[0] / 2 - d.textlength(s, font=_font(9)) / 2, 28), s, font=_font(9),
-           fill=(255, 220, 90, 255))
+    d.text((CONFIRM[0] / 2 - d.textlength(s, font=_font(9)) / 2, 29), s, font=_font(9),
+           fill=YELLOW + (255,))
     return im
 
 
@@ -262,7 +319,7 @@ def info_picture(lines):
     y = 1
     vx = 2 + 6 * 8 + 4
     for label, value in lines[:4]:
-        d.text((2, y + 3), label.upper()[:6], font=lab, fill=(120, 200, 255, 255))
+        d.text((2, y + 3), label.upper()[:6], font=lab, fill=CYAN + (255,))
         v = str(value).upper()
         while d.textlength(v, font=val) > INFO[0] - vx and len(v) > 4:
             v = v[:-3].rstrip() + "."
@@ -282,12 +339,17 @@ def banner_from(picture: Image.Image, title: str):
     return _caption(pic, title)
 
 
-def plain_banner(title: str, rgb=(40, 60, 140)):
-    """A 144x64 banner of diagonal stripes in `rgb` with `title` along the bottom."""
-    g = Image.new("RGB", BANNER, rgb)
+def plain_banner(title: str, rgb=(46, 20, 104)):
+    """A 144x64 banner: a sunburst in `rgb` (rays turning round a point under the middle, as on
+    the DDR SHINE boot screen) with `title` along the bottom."""
+    import math
+    g = Image.new("RGB", BANNER, tuple(c // 3 for c in rgb))
     d = ImageDraw.Draw(g)
-    for i in range(0, BANNER[0] + BANNER[1], 12):
-        d.line([(i, 0), (i - BANNER[1], BANNER[1])], fill=tuple(min(255, c + 25) for c in rgb), width=4)
+    cx, cy, r = BANNER[0] / 2, BANNER[1] * .62, 200
+    for i in range(12):
+        a = i * 2 * math.pi / 12 + .2
+        d.polygon([(cx, cy), (cx + r * math.cos(a), cy + r * math.sin(a)),
+                   (cx + r * math.cos(a + .22), cy + r * math.sin(a + .22))], fill=rgb)
     return _caption(g, title)
 
 
@@ -297,7 +359,7 @@ def _caption(pic, title):
     band = Image.new("RGBA", (BANNER[0], 14), (0, 0, 0, 170))
     pic.alpha_composite(band, (0, BANNER[1] - 14))
     pic.alpha_composite(text_strip(title.upper(), (BANNER[0], 14), 10, align="center"), (0, BANNER[1] - 14))
-    ImageDraw.Draw(pic).rectangle([0, 0, BANNER[0] - 1, BANNER[1] - 1], outline=(255, 255, 255, 255))
+    ImageDraw.Draw(pic).rectangle([0, 0, BANNER[0] - 1, BANNER[1] - 1], outline=PINK + (255,))
     return pic
 
 
@@ -383,14 +445,14 @@ def font_atlas():
 
 def test_entry():
     """The TEST MODE menu entry (title, banner, info)."""
-    return {"title": TEST_TITLE, "banner": plain_banner(TEST_TITLE, (120, 40, 40)),
+    return {"title": TEST_TITLE, "banner": plain_banner(TEST_TITLE, (130, 30, 60)),
             "info": [("sound", "TOPS / SUBS"), ("input", "PAD SENSORS"), ("lights", "EVERY LAMP"),
                      ("dip", "SW1 = BOOT")]}
 
 
 def boot_entry():
     """The BOOT INSTALLED menu entry: starts the game already in the onboard flash."""
-    return {"title": BOOT_TITLE, "banner": plain_banner(BOOT_TITLE, (30, 100, 50)),
+    return {"title": BOOT_TITLE, "banner": plain_banner(BOOT_TITLE, (20, 90, 110)),
             "info": [("flash", "ONBOARD"), ("does", "NO INSTALL"), ("press", "1P START")]}
 
 

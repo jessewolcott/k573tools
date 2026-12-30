@@ -344,15 +344,17 @@ def menu_exe(menu, style="graphical", header="DDR FIX", game_ids=(), video=None,
         test = {"fpga": fpga}         # the hardware test mode (fancymenu.data_block)
         room = fancymenu.DATA_MAX - len(fancymenu.data_block(table, ents, None, test, boot=True)) - 4096
         vid = None
-        if video != "none":
+        # no video: the menu draws the DDR SHINE sunburst itself ("chevrons" = the older
+        # generated background as MDEC video)
+        if video not in (None, "none", "default"):
             budget = min(room, 600 * 1024)
             cache = os.path.join(WORK, f"menu-video-{budget}.bin")
-            if video is None and os.path.exists(cache):
+            if video == "chevrons" and os.path.exists(cache):
                 vid = open(cache, "rb").read()
             else:
-                frames = mdecvid.default_frames(32) if video is None else mdecvid.frames_from(video)
+                frames = mdecvid.default_frames(32) if video == "chevrons" else mdecvid.frames_from(video)
                 vid = mdecvid.encode_frames(frames, budget)
-                if video is None:
+                if video == "chevrons":
                     os.makedirs(WORK, exist_ok=True)
                     open(cache, "wb").write(vid)
         exe, menu_file = fancymenu.install(bytes(exe), fancymenu.data_block(table, ents, vid, test, boot=True))
@@ -461,7 +463,7 @@ def main(description=None, commands=None):
         if name == "build":
             b.add_argument("--out", required=True)
             b.add_argument("--text-menu", action="store_true")
-            b.add_argument("--video", help="background video file / PNG folder, or none")
+            b.add_argument("--video", help="background video file / PNG folder, or chevrons (default: the DDR SHINE sunburst)")
             b.add_argument("--no-chd", action="store_true")
     for name in commands:
         sub.add_parser(name)
