@@ -9,10 +9,11 @@ and the MAME scripts that test a disc.
 
 <p align="center">
   <img src="docs/images/graphical-menu.gif" width="480" alt="The graphical installer menu running in MAME: header, entry list with an animated highlight, banner and info panel over a scrolling arrow background">
-  <img src="docs/images/install-confirm.png" width="320" alt="The menu's INSTALL MIX? confirm screen">
+  <img src="docs/images/install-confirm.gif" width="320" alt="The menu's INSTALL MIX? confirm screen">
 </p>
-<p align="center"><sub>The graphical installer menu on a DDR5thMixFix disc, captured in MAME. Every picture in it is
-drawn by <code>fancymenu.py</code>; nothing comes from Konami's data.</sub></p>
+<p align="center"><sub>The graphical installer menu on a DDRShine SuperDisc, captured in MAME. The header, panels,
+font and background are drawn by <code>fancymenu.py</code>; each entry's banner comes from the game the disc
+carries, read from the user's own disc at build time.</sub></p>
 
 There is no Konami data here, and there must never be: no game programs, flash images, disc
 images, PSX.EXE, audio, artwork or anything extracted from them. Every tool reads those from the
