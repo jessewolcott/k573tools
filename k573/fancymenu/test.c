@@ -23,11 +23,18 @@
  *   the pages say so and use what works (CPLD lamps, plain arrows).
  */
 
-#define TEST_MAGIC 0x31545354u    /* "TST1" */
+/* The data block's extras (Data.reserved): the TEST MODE and BOOT INSTALLED entries */
+#define EXTRAS_MAGIC 0x31525458u  /* "XTR1" */
+#define NO_ENTRY 0xffffffffu
 
 typedef struct {
-    u32 magic, index, font, fpga, fpga_len;
-} TestData;
+    u32 magic;
+    u32 test;       /* menu entry of TEST MODE, or NO_ENTRY */
+    u32 font;       /* Image: the 8x8 font atlas (ASCII 32-95) */
+    u32 fpga, fpga_len;   /* the digital I/O board's bitstream, or 0 */
+    u32 boot;       /* menu entry of BOOT INSTALLED, or NO_ENTRY */
+    u32 first;      /* menu entries before the installer table's first (its index = sel - first) */
+} Extras;
 
 #define IO16(o) (*(volatile u16 *)(0x1f640000 + (o)))
 #define SYS_OUT (*(volatile u16 *)0x1f400000)
@@ -633,16 +640,12 @@ static void test_leave_page(int page)
 
 static int test_mode(const Data *D)
 {
-    const TestData *T = (const TestData *)D->reserved;
+    const Extras *T = (const Extras *)D->reserved;
     static const char *const pages[3] = {"SOUND", "INPUT", "LIGHTS"};
     int page = 0, buf = 0, tone = TONE_BOTH, lamp = 0, scan = 1, hold = 0, i;
     u32 tick = 0, scans = 0;
 
-    if (!T || T->magic != TEST_MAGIC) return 0;
-    font = (const Image *)T->font;
-    image_put(font);
-    stat_wait(ST_IDLE | ST_EMPTY);
-    if (fail) return 0;
+    if (!T || T->magic != EXTRAS_MAGIC || !font) return 0;
 
     /* set up: the counter, the board and its FPGA, the speakers */
     rc_setup();

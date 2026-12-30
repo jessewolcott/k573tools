@@ -82,7 +82,7 @@ def run(chd, entry, out, seq, stop, every, test_hold=8, skip_install=False):
         # install.lua: wait for the menu, step to the entry, Start (and Start again on the
         # graphical menu's "INSTALL MIX?"), then let the install run until 900 emulated seconds
         env = dict(os.environ, DDRS_STOP="900",
-                   DDRS_MIX_PRESSES=str(installer.presses_for(entry, len(meta["menu"]))))
+                   DDRS_MIX_PRESSES=str(installer.disc_presses(meta, entry)))
         if meta.get("menu_style") == "graphical":
             env["DDRS_CONFIRM"] = "1"
         r = subprocess.run(mame + ["-snapshot_directory", snaps, "-snapname", "inst_%i",

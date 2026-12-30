@@ -13,9 +13,9 @@
  * watchdog routines, the JAMMA inputs read directly (debounced here), and SPU voices 0-2 for the
  * 2P side's sounds (SPU RAM 0x1000-0x100f; voices 0-3 in the test mode).
  *
- * With a TEST MODE entry in the data block (Data.reserved -> TestData) the menu also holds the
- * hardware test mode (test.c): picked like a mix, or entered at once when DIP switch 1 is on.
- * It returns to the menu.
+ * The data block's extras (Data.reserved -> Extras) add two entries that aren't installs:
+ * BOOT INSTALLED (boot.c; first, and selected at start, so one press of Start boots the game in
+ * the flash) and TEST MODE (test.c; last, and entered at once when DIP switch 1 is on).
  */
 typedef unsigned int u32;
 typedef unsigned short u16;
@@ -387,6 +387,7 @@ static void sound_exit(void)
 }
 
 #include "test.c"
+#include "boot.c"
 
 static const signed char wave[16] = {0, 1, 2, 3, 3, 3, 2, 1, 0, -1, -2, -3, -3, -3, -2, -1};
 
@@ -394,19 +395,27 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
 {
     const Data *D = (const Data *)DATA_ADDR;
     const Video *V;
-    const u32 *frame = 0;
+    const u32 *vframe = 0;
     u32 tick = 0, vf = 0;
-    int n, sel = 0, confirm = 0, buf = 0, i, pitch, top, test_at = -1;
+    int n, sel = 0, confirm = 0, buf = 0, i, pitch, top, test_at = -1, boot_at = -1, first = 0;
+    int message = 0;
     const u32 *table;
-    const TestData *T;
+    const Extras *T;
 
     if (D->magic != MAGIC || D->count == 0 || D->count > 16)
         return TEXT_MENU(a0, a1);
     n = (int)D->count;
     table = (const u32 *)D->table;
     V = (const Video *)D->video;
-    T = (const TestData *)D->reserved;
-    if (T && T->magic == TEST_MAGIC && T->index < D->count) test_at = (int)T->index;
+    T = (const Extras *)D->reserved;
+    font = 0;
+    if (T && T->magic == EXTRAS_MAGIC) {
+        if (T->test < D->count) test_at = (int)T->test;
+        if (T->boot < D->count) boot_at = (int)T->boot;
+        if (T->first < D->count) first = (int)T->first;
+        font = (const Image *)T->font;
+    }
+    if (boot_at >= 0) sel = boot_at;
 
     /* let the installer's own GPU work finish before taking the GPU over */
     fail = 0;
@@ -417,10 +426,11 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
     image_put((const Image *)D->header);
     image_put((const Image *)D->footer);
     image_put((const Image *)D->confirm);
+    if (font) image_put(font);
     for (i = 0; i < n; i++)
         image_put((const Image *)D->entry[i][0]);
-    image_put((const Image *)D->entry[0][1]);
-    image_put((const Image *)D->entry[0][2]);
+    image_put((const Image *)D->entry[sel][1]);
+    image_put((const Image *)D->entry[sel][2]);
     if (fail) goto give_up;
 
     /* buttons already down when the menu starts (or reading as down) are not presses */
@@ -459,7 +469,10 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
         } else {
             if (edge & P1(J_B2)) { sel = sel ? sel - 1 : n - 1; changed = 1; }
             if (edge & P1(J_B3)) { sel = sel + 1 == n ? 0 : sel + 1; changed = 1; }
-            if ((edge & P1(J_START)) && sel == test_at) {
+            if ((edge & P1(J_START)) && sel == boot_at) {
+                boot_installed();            /* comes back only if the flash has no game */
+                message = 150;
+            } else if ((edge & P1(J_START)) && sel == test_at) {
                 test_mode(D);
                 menu_voices();
                 if (fail) goto give_up;
@@ -475,14 +488,14 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
         cmd1(0xe4000000 | ((u32)(y0 + 239) << 10) | 319);
         cmd1(0xe5000000 | ((u32)y0 << 11));
         if (V && V->nframes) {
-            if (!frame || (tick & 3) == 0) {
+            if (!vframe || (tick & 3) == 0) {
                 const u32 *f = (const u32 *)(V + 1);
                 u32 k;
                 for (k = 0; k < vf; k++) f += 1 + f[0] / 2;
-                frame = f;
+                vframe = f;
                 vf = vf + 1 == V->nframes ? 0 : vf + 1;
             }
-            mdec_picture((const u16 *)(frame + 1), frame[0], 0, y0, 320, 240);
+            mdec_picture((const u16 *)(vframe + 1), vframe[0], 0, y0, 320, 240);
         } else {
             u32 c[3] = {0x02201020, (u32)y0 << 16, (240u << 16) | 320};
             cmd(c, 3);
@@ -513,6 +526,13 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
                 sprite(c, 160 - c->w / 2, 96, 0x808080);
             }
         }
+        if (message) {
+            message--;
+            fill(52, 100, 216, 36, 0x301408);
+            frame(52, 100, 216, 36, 0x4040c0);
+            text_sh(60, 106, "NO GAME IN THE FLASH", 0x8080ff);
+            text(60, 120, "INSTALL A MIX FIRST", 0x808080);
+        }
         stat_wait(ST_IDLE | ST_EMPTY);
         if (fail) goto give_up;
         GP1 = 0x05000000 | ((u32)y0 << 10);   /* show it from the next frame */
@@ -523,7 +543,7 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
     /* leave the screen to the installer: its frame routine resets both buffers */
     sound_exit();
     stat_wait(ST_IDLE | ST_EMPTY);
-    SELECT((void *)(table + 3 * sel));
+    SELECT((void *)(table + 3 * (sel - first)));
     KICK();
     return 0;
 

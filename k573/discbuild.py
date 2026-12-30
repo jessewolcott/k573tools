@@ -342,7 +342,7 @@ def menu_exe(menu, style="graphical", header="DDR FIX", game_ids=(), video=None,
                          "info": [("engine", g["engine"]), ("ver", g["version"])]})
         table = fancymenu.table_address(exe)
         test = {"fpga": fpga}         # the hardware test mode (fancymenu.data_block)
-        room = fancymenu.DATA_MAX - len(fancymenu.data_block(table, ents, None, test)) - 4096
+        room = fancymenu.DATA_MAX - len(fancymenu.data_block(table, ents, None, test, boot=True)) - 4096
         vid = None
         if video != "none":
             budget = min(room, 600 * 1024)
@@ -355,7 +355,7 @@ def menu_exe(menu, style="graphical", header="DDR FIX", game_ids=(), video=None,
                 if video is None:
                     os.makedirs(WORK, exist_ok=True)
                     open(cache, "wb").write(vid)
-        exe, menu_file = fancymenu.install(bytes(exe), fancymenu.data_block(table, ents, vid, test))
+        exe, menu_file = fancymenu.install(bytes(exe), fancymenu.data_block(table, ents, vid, test, boot=True))
         return exe, menu_file
     return bytes(exe), None
 
@@ -407,6 +407,8 @@ def build(out_iso, game_ids, over, style="graphical", chd=True, volume="DDRFIX",
     result = {"iso": os.path.abspath(out_iso), "sectors": sectors, "bytes": sectors * SECTOR,
               "menu": [{"title": t, "onboard": g, "card": c} for t, g, c in menu],
               "menu_style": style, "games": report, "fits": fits(sectors)}
+    if style == "graphical":      # BOOT INSTALLED first, TEST MODE last (installer.disc_presses)
+        result.update(menu_first=1, menu_extra=2)
     if chd:
         out_chd = os.path.splitext(out_iso)[0] + ".chd"
         if os.path.exists(out_chd):

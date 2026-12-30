@@ -146,6 +146,14 @@ def presses_for(index: int, count: int) -> int:
     return (count - index) % count
 
 
+def disc_presses(meta: dict, index: int) -> int:
+    """presses_for() on a built disc, from its .json (`meta`): the graphical menu adds entries
+    that aren't installs (BOOT INSTALLED first, where the cursor starts, and TEST MODE last),
+    recorded as menu_first (entries before the table's first) and menu_extra (all of them)."""
+    first, extra = meta.get("menu_first", 0), meta.get("menu_extra", 0)
+    return presses_for(index + first, len(meta["menu"]) + extra)
+
+
 def main(argv):
     """`list [EXE]`: print the menu of EXE, or of the DVD image's PSX.EXE (DDRSHINE_SOURCE or
     the using repo's Source/, then clarity-with-stage2-dvd.iso; the library sits at

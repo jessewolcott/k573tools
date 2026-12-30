@@ -86,8 +86,10 @@ INFO = (144, 60)
 CONFIRM = (224, 48)
 VRAM = {"header": (320, 0), "footer": (320, 24), "titles": (320, 40), "banner": (320, 256),
         "info": (320, 320), "confirm": (320, 384), "font": (320, 440)}
-TEST_MAGIC = b"TST1"
+EXTRAS_MAGIC = b"XTR1"
 TEST_TITLE = "TEST MODE"
+BOOT_TITLE = "BOOT INSTALLED"
+NO_ENTRY = 0xFFFFFFFF
 FPGA_FILE = "data/fpga/fpga_mp3.bin"        # the digital I/O board's FPGA bitstream (in the flash)
 
 HIGHLIGHT_RGB = 0x20                         # blue part of the row highlight
@@ -386,6 +388,12 @@ def test_entry():
                      ("dip", "SW1 = BOOT")]}
 
 
+def boot_entry():
+    """The BOOT INSTALLED menu entry: starts the game already in the onboard flash."""
+    return {"title": BOOT_TITLE, "banner": plain_banner(BOOT_TITLE, (30, 100, 50)),
+            "info": [("flash", "ONBOARD"), ("does", "NO INSTALL"), ("press", "1P START")]}
+
+
 def fpga_bitstream(images):
     """The FPGA bitstream (FPGA_FILE) from the first of `images` (onboard flash images: bytes or
     paths) that has it stored plainly, or None. Every DDR mix with the digital I/O board ships
@@ -405,15 +413,16 @@ def fpga_bitstream(images):
     return None
 
 
-def data_block(table_addr, entries, video=None, test=None):
-    """entries: [{"title": str, "banner": PIL image (BANNER), "info": [(label, value)]}].
-    video: mdecvid.encode_frames blob or None. test: None for no test mode, else
-    {"fpga": bitstream bytes or None}: adds the TEST MODE entry after the others (the menu runs
-    its hardware test mode for it, and at boot with DIP switch 1 on). -> bytes placed at DATA_ADDR."""
-    if test is not None:
-        entries = list(entries) + [test_entry()]
+def data_block(table_addr, entries, video=None, test=None, boot=False):
+    """entries: [{"title": str, "banner": PIL image (BANNER), "info": [(label, value)]}], the
+    installer table's entries in order. video: mdecvid.encode_frames blob or None.
+    boot: add BOOT INSTALLED as the first entry, selected at start (boots the game in the flash).
+    test: None for no test mode, else {"fpga": bitstream bytes or None}: adds TEST MODE as the
+    last entry (the hardware test mode; also entered at boot with DIP switch 1 on).
+    -> bytes placed at DATA_ADDR."""
+    entries = ([boot_entry()] if boot else []) + list(entries) + ([test_entry()] if test is not None else [])
     if not 1 <= len(entries) <= 16:
-        raise SystemExit("the graphical menu takes 1-16 entries" + (" (TEST MODE included)" if test else ""))
+        raise SystemExit("the graphical menu takes 1-16 entries (BOOT INSTALLED and TEST MODE included)")
     blob = _Blob()
     blob.add(b"\0" * (12 * 4 + 16 * 12))     # the header, filled in below
     tables = blob.add(mdecvid.tables_blob())
@@ -432,17 +441,19 @@ def data_block(table_addr, entries, video=None, test=None):
         inf = _image(blob, to16(info_picture(e["info"])), *VRAM["info"])
         ents.append((t, b, inf))
     vid = blob.add(video) if video else 0
-    tst = 0
-    if test is not None:
+    extras = 0
+    if test is not None or boot:
         font = _image(blob, to16(font_atlas()), *VRAM["font"])
-        fpga = test.get("fpga") or b""
+        fpga = (test or {}).get("fpga") or b""
         fp = blob.add(fpga) if fpga else 0
-        tst = blob.add(TEST_MAGIC + struct.pack("<4I", len(entries) - 1, font, fp, len(fpga)))
+        extras = blob.add(EXTRAS_MAGIC + struct.pack(
+            "<6I", len(entries) - 1 if test is not None else NO_ENTRY, font, fp, len(fpga),
+            0 if boot else NO_ENTRY, 1 if boot else 0))
     if len(blob.b) > DATA_MAX:
         raise SystemExit(f"menu data is {len(blob.b)} bytes; the room is {DATA_MAX} "
                          f"(use a shorter background video)")
     head = MAGIC + struct.pack("<11I", len(entries), table_addr, 0, header, footer, confirm, vid, tables,
-                               HIGHLIGHT_RGB, ACCENT_RGB, tst)
+                               HIGHLIGHT_RGB, ACCENT_RGB, extras)
     for k in range(16):
         head += struct.pack("<3I", *(ents[k] if k < len(ents) else (0, 0, 0)))
     blob.b[:len(head)] = head

@@ -110,6 +110,33 @@ flowchart LR
     M -->|stub| R2
 ```
 
+## Boot installed
+
+The first entry of every graphical menu is **BOOT INSTALLED**, and the cursor starts on it. With
+DIP switch 4 left on the CD, the cabinet boots the disc, and one press of 1P Start starts
+whatever is already in the onboard flash. Nothing is written and there's no confirm screen. The
+disc stays in the drive, so the game still finds its CD folder. Code: `fancymenu/boot.c`.
+
+It does what the BIOS does when DIP switch 4 is set to flash (the 700A01 BIOS shell, flash boot
+at `0x803c20e0`):
+1. Select the onboard flash, bank 0: `0x1f500000` bits 4-5 = 0, bits 0-3 = 0 (the register reads
+   back; bit 6 is kept).
+2. Check `PS-X EXE` at `0x1f000024`, and a CRC-32 of the header's bytes at offsets 0, 1, 2, 4, 8, ...
+   below the program size against the word at `0x1f000020`.
+3. EnterCriticalSection, then the installer's own StopCallback (`0x8031ca3c`), which puts the
+   kernel's interrupt handlers back before the installer is overwritten.
+4. Copy the program from `0x1f000824` to its load address (the game's boot shell, at
+   `0x80300000`, over the installer), kicking the watchdog directly (`0x1f5c0000`).
+5. FlushCache (`A(0x44)`) and Exec (`A(0x43)`) with the header.
+
+The menu code runs from `0x8022xxxx` and checks that the program misses it, its data and the
+stack. If the flash holds no valid program, the menu says "NO GAME IN THE FLASH" and stays up.
+The BIOS also tries PC card slots before the onboard flash; BOOT INSTALLED uses the onboard
+flash only.
+
+In MAME (`tools/mame/lua/bootinstalled.lua` in DDRShine) an installed 5thMIX boots through its
+own BOOT CHECK to the attract loop, and an empty machine shows the message.
+
 ## Test mode
 
 Every graphical menu ends with a **TEST MODE** entry: a hardware check for the cabinet, run
