@@ -5,6 +5,8 @@ writing ISO 9660 images, the SuperDisc installer's menu (text and graphical), th
 background video, flash checksums and the flash file system, the installer-disc builder engine,
 and the MAME scripts that test a disc.
 
+> This has not been validated on a real machine yet. Issues are open for testing results.
+
 <p align="center">
   <img src="docs/images/graphical-menu.gif" width="480" alt="The graphical installer menu running in MAME: header, entry list with an animated highlight, banner and info panel over a scrolling arrow background">
   <img src="docs/images/install-confirm.png" width="320" alt="The menu's INSTALL MIX? confirm screen">
