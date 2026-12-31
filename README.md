@@ -40,6 +40,8 @@ k573/                      Python package (Python 3; Pillow and numpy only where
   fancymenu/menu.c, menu.ld, menu.bin
                            the menu program (MIPS, built with mipsel-none-elf-gcc; the .bin files
                            are prebuilt so no compiler is needed)
+  fancymenu/boot.c, test.c, verify.c
+                           BOOT INSTALLED, TEST MODE and VERIFY INSTALLED (included by menu.c)
   fancymenu/stub.c, stub.ld, stub.bin
                            the 456-byte loader stub inside PSX.EXE that reads MENU.BIN and runs
                            the menu, or the text menu if anything is wrong
@@ -61,6 +63,8 @@ k573/                      Python package (Python 3; Pillow and numpy only where
 mame/lua/
   install.lua              drive the SuperDisc installer menu in MAME (DDRS_MIX_PRESSES,
                            DDRS_CONFIRM, DDRS_STOP, DDRS_EXTRA_LUA)
+  verify.lua               run the graphical menu's VERIFY INSTALLED on a machine's flash and
+                           snapshot it (DDRS_VERIFY_PRESSES, DDRS_BACK_AT, DDRS_CANCEL_AT)
   boot.lua                 boot an installed game from flash and play a key sequence (DDRFIX_SEQ,
                            DDRFIX_STOP, DDRFIX_EVERY, DDRFIX_TEST_HOLD); used by disctest.py
   watchdog.lua             log gaps between 573 watchdog kicks longer than the hardware allows
@@ -139,6 +143,62 @@ flash only.
 
 In MAME (`tools/mame/lua/bootinstalled.lua` in DDRShine) an installed 5thMIX boots through its
 own BOOT CHECK to the attract loop, and an empty machine shows the message.
+
+## Verify installed
+
+Next to TEST MODE (just above it) is **VERIFY INSTALLED**: it reads the onboard flash, and the PC
+card when the mix has one, and checks them against the images on this disc. Nothing is written.
+Code: `fancymenu/verify.c`; the expected sums come from the disc builder
+(`fancymenu.verify_records`, passed to `data_block(verify=...)`).
+
+The screen shows a block map filling in as it reads (one cell per 128 KB block, a row per 4 MB
+bank) and then one of:
+
+| Result | Meaning |
+|---|---|
+| **MATCH** | The flash holds the mix shown (its title strip), every block of the onboard flash and the PC card matches, and so do the whole-part sums |
+| **MISMATCH** | The mix it looks most like, with each part's bad block count and the chips those blocks are on (31M ... 27H, the installer's own names; red cells in the map). "NOT A MIX ON THIS DISC" when fewer than half the onboard blocks match any entry. "NO MATCH: MISSING?" when no card block matches (no card, or a different one) |
+| **EMPTY** | The start of the onboard flash is erased (all 0xFF or all 0): nothing installed |
+
+1P Start cancels while it reads; afterwards any 1P button goes back to the menu. MATCH plays the
+C-E-G chord on the 2P notes' voices.
+
+What it compares (the same arithmetic in `fancymenu.flash_sums` and `verify.c`), over 32-bit
+little-endian words `w`:
+- per 128 KB block: `e = sum(w & 0x00ff00ff)`, `o = sum((w >> 8) & 0x00ff00ff)` (mod 2^32), each
+  folded to 16 bits as `(s + (s >> 16)) & 0xffff`. `e` covers the even bytes (lane 0, chips 31x),
+  `o` the odd bytes (lane 1, chips 27x), so a bad block names its chip, as checksum.dat does.
+- per part: `a = sum(w)` and `b` = the sum of the running `a` (a Fletcher-style pair), which
+  catches data in the wrong place.
+- The onboard image's first 0x20 bytes count as zero: the installer writes its 24-byte machine ID
+  there (DDRShine's docs/disc-map.md: the installed flash equals the image apart from that).
+
+The sums take about 1.5 KB per entry (4 bytes a block: 128 for a 16 MB onboard image, 256 for a
+32 MB card), taken from the background video's room. Hardware access follows `boot.c`: the
+bank register at `0x1f500000` (bits 0-3 bank, bits 4-5 device: 0 onboard, 2 = PC card slot 2,
+where the installer writes the card image; bit 6 and up kept, and the register put back after
+each run of reads), the 4 MB window at `0x1f000000`, 32-bit reads. PC card slot 2's detect line
+(`0x1f400004` bit 27, 1 = empty in MAME) only words the message ("NONE IN SLOT 2?"): an empty
+slot reads like erased flash, so the image's unused blocks still match. The scan runs only while the menu would otherwise wait
+for VBlank, and clears the watchdog every 8 KB read and samples the buttons every 1 KB.
+
+The disc builders add it by default when the menu has a slot for it (16 entries at most, BOOT
+INSTALLED and TEST MODE included, so up to 13 mixes): `discbuild` `build --no-verify` and
+`menu_exe(verify=None)`, DDRShine's `builds.make_disc(verify=False)`. The disc's .json records
+`menu_verify` and counts it in `menu_extra` (`installer.disc_presses`).
+
+<p align="center">
+  <img src="docs/images/verify-installed.png" width="720" alt="VERIFY INSTALLED results in MAME: MATCH, MISMATCH with two bad onboard blocks and one bad card block, MISMATCH with no card in slot 2, MISMATCH for a game not on the disc, and EMPTY">
+</p>
+
+In MAME (`mame/lua/verify.lua`, every run with `watchdog.lua` and `gpurules.lua` loaded: no
+menu GPU violations, no watchdog gap from the menu): a fresh machine shows EMPTY; each entry
+installed by the installer and then booted shows MATCH with its name; a byte flipped in the
+nvram of chips 31J and 27M and of the card shows MISMATCH with those two blocks and chips and one
+card block; another game's onboard image shows NOT A MIX ON THIS DISC; an empty slot 2 shows
+NONE IN SLOT 2?. A full 16 MB + 32 MB check takes about 15 emulated seconds; MAME doesn't time
+the flash bus, so a cabinet may be slower. Untested on a cabinet: the read speed, and reading
+the PC card through the bank register from the installer rather than the game.
 
 ## Test mode
 

@@ -148,8 +148,9 @@ def presses_for(index: int, count: int) -> int:
 
 def disc_presses(meta: dict, index: int) -> int:
     """presses_for() on a built disc, from its .json (`meta`): the graphical menu adds entries
-    that aren't installs (BOOT INSTALLED first, where the cursor starts, and TEST MODE last),
-    recorded as menu_first (entries before the table's first) and menu_extra (all of them)."""
+    that aren't installs (BOOT INSTALLED first, where the cursor starts, then VERIFY INSTALLED and
+    TEST MODE last), recorded as menu_first (entries before the table's first) and menu_extra
+    (all of them)."""
     first, extra = meta.get("menu_first", 0), meta.get("menu_extra", 0)
     return presses_for(index + first, len(meta["menu"]) + extra)
 

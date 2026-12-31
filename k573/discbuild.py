@@ -27,7 +27,7 @@ Source isos are relative to the repo's Source/; a MODE1/2352 .bin is converted t
 Source/work/ once. PRESETS[name] = dict(games=[ids], volume=ISO volume id, header=menu header).
 
 Command line (the using repo's makedisc.py passes it on):
-  build --preset P | --game G ... --out X.iso [--text-menu] [--video V|none] [--no-chd]
+  build --preset P | --game G ... --out X.iso [--text-menu] [--video V|none] [--no-chd] [--no-verify]
   size  --preset P | --game G ...                      what each game needs, vs CD/DVD sizes
   per-game overrides (repeatable, GAME=VALUE):
   --onboard G=FILE   the 16 MB onboard flash image (GAME.DAT); patched programs go here
@@ -47,9 +47,10 @@ What `build` does, in order: read the onboard image, rename the CD folders, appl
 point "game.dat" and "/CARD.DAT" at the game's IN/ names (cdpaths.name_images), reseal
 checksum.dat, write the installer menu into PSX.EXE (installer.write_menu), repoint its default
 image (0x80300454, /cdrom/IN/8G -> the first entry's image), add the graphical menu unless
---text-menu, store the EXE under four boot names, write the ISO (identical files stored once),
-then the CHD (chdman createcd) and a .json report next to the ISO: the menu, each game's folders
-and file counts, the patches made, the number of literal CD paths checked, and which media it
+--text-menu (with VERIFY INSTALLED's sums of each entry's images unless --no-verify), store
+the EXE under four boot names, write the ISO (identical files stored once), then the CHD
+(chdman createcd) and a .json report next to the ISO: the menu, each game's folders and file
+counts, the patches made, the number of literal CD paths checked, and which media it
 fits (MEDIA).
 
 The SuperDisc PSX.EXE comes from the first of DVD_CANDIDATES that exists (by default
@@ -312,12 +313,14 @@ def _size(src):
     return src[3] if src[0] == "iso" else os.path.getsize(src[1]) if src[0] == "file" else len(src[1])
 
 
-def menu_exe(menu, style="graphical", header="DDR FIX", game_ids=(), video=None, fpga=None):
+def menu_exe(menu, style="graphical", header="DDR FIX", game_ids=(), video=None, fpga=None, verify=None):
     """The installer PSX.EXE with our menu written in.
 
     menu: [(title, onboard path, card path)]; style: "graphical" or "text"; header: the
     graphical menu's header line; game_ids: for each entry's banner colour and info lines;
-    fpga: the FPGA bitstream for the test mode (fancymenu.fpga_bitstream), or None.
+    fpga: the FPGA bitstream for the test mode (fancymenu.fpga_bitstream), or None;
+    verify: VERIFY INSTALLED's sums, fancymenu.verify_records(menu, files), or None for no
+    VERIFY INSTALLED entry.
     video: background video file/folder, "none", or None for the default (cached in
     Source/work/menu-video-<budget>.bin). Returns (the program bytes, MENU.BIN bytes or None)."""
     exe = bytearray(superdisc_exe())
@@ -342,7 +345,8 @@ def menu_exe(menu, style="graphical", header="DDR FIX", game_ids=(), video=None,
                          "info": [("engine", g["engine"]), ("ver", g["version"])]})
         table = fancymenu.table_address(exe)
         test = {"fpga": fpga}         # the hardware test mode (fancymenu.data_block)
-        room = fancymenu.DATA_MAX - len(fancymenu.data_block(table, ents, None, test, boot=True)) - 4096
+        room = fancymenu.DATA_MAX - len(fancymenu.data_block(table, ents, None, test, boot=True,
+                                                             verify=verify)) - 4096
         vid = None
         # no video: the menu draws the DDR SHINE sunburst itself ("chevrons" = the older
         # generated background as MDEC video)
@@ -357,7 +361,8 @@ def menu_exe(menu, style="graphical", header="DDR FIX", game_ids=(), video=None,
                 if video == "chevrons":
                     os.makedirs(WORK, exist_ok=True)
                     open(cache, "wb").write(vid)
-        exe, menu_file = fancymenu.install(bytes(exe), fancymenu.data_block(table, ents, vid, test, boot=True))
+        exe, menu_file = fancymenu.install(bytes(exe), fancymenu.data_block(table, ents, vid, test, boot=True,
+                                                                            verify=verify))
         return exe, menu_file
     return bytes(exe), None
 
@@ -372,14 +377,14 @@ def fancymenu_file_name():
 
 
 def build(out_iso, game_ids, over, style="graphical", chd=True, volume="DDRFIX", header="DDR FIX",
-          video=None):
+          video=None, verify=True):
     """Build the disc: plan(), the installer under its four boot names, then the ISO (identical
     files stored once), the CHD (chd=True; needs chdman) and the .json.
 
     out_iso: output path; game_ids, over: as for plan(); style: menu style; volume: ISO volume id;
     header: menu header; video: as for menu_exe(). Returns the dict written to the .json."""
     menu, files, report = plan(game_ids, over)
-    fpga = None
+    fpga = sums = None
     if style == "graphical":
         try:
             from . import fancymenu
@@ -387,7 +392,10 @@ def build(out_iso, game_ids, over, style="graphical", chd=True, volume="DDRFIX",
             import fancymenu
         fpga = fancymenu.fpga_bitstream(src[1] for p, src in files.items()
                                         if p.startswith("IN/") and src[0] == "bytes")
-    exe, menu_file = menu_exe(menu, style, header, game_ids, video, fpga)
+        # VERIFY INSTALLED needs a menu slot: 16 at most with BOOT INSTALLED and TEST MODE
+        if verify and len(menu) + 3 <= 16:
+            sums = fancymenu.verify_records(menu, files)
+    exe, menu_file = menu_exe(menu, style, header, game_ids, video, fpga, sums)
     for n in BOOT_NAMES:
         files[n] = ("bytes", exe)
     if menu_file:
@@ -409,8 +417,8 @@ def build(out_iso, game_ids, over, style="graphical", chd=True, volume="DDRFIX",
     result = {"iso": os.path.abspath(out_iso), "sectors": sectors, "bytes": sectors * SECTOR,
               "menu": [{"title": t, "onboard": g, "card": c} for t, g, c in menu],
               "menu_style": style, "games": report, "fits": fits(sectors)}
-    if style == "graphical":      # BOOT INSTALLED first, TEST MODE last (installer.disc_presses)
-        result.update(menu_first=1, menu_extra=2)
+    if style == "graphical":      # BOOT INSTALLED first, [VERIFY INSTALLED,] TEST MODE last
+        result.update(menu_first=1, menu_extra=3 if sums else 2, menu_verify=bool(sums))   # installer.disc_presses
     if chd:
         out_chd = os.path.splitext(out_iso)[0] + ".chd"
         if os.path.exists(out_chd):
@@ -465,6 +473,8 @@ def main(description=None, commands=None):
             b.add_argument("--text-menu", action="store_true")
             b.add_argument("--video", help="background video file / PNG folder, or chevrons (default: the DDR SHINE sunburst)")
             b.add_argument("--no-chd", action="store_true")
+            b.add_argument("--no-verify", action="store_true",
+                           help="leave VERIFY INSTALLED out of the graphical menu")
     for name in commands:
         sub.add_parser(name)
     a = ap.parse_args()
@@ -481,7 +491,7 @@ def main(description=None, commands=None):
         size_report(games, over)
         return
     r = build(a.out, games, over, "text" if a.text_menu else "graphical", not a.no_chd,
-              preset.get("volume", "DDRFIX"), preset.get("header", "DDR FIX"), a.video)
+              preset.get("volume", "DDRFIX"), preset.get("header", "DDR FIX"), a.video, not a.no_verify)
     for i, m in enumerate(r["menu"]):
         print(f"{i:2} {m['title']:28} {m['onboard']} {m['card'] or '-'}")
     for g in r["games"]:
