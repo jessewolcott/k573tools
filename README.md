@@ -125,24 +125,55 @@ whatever is already in the onboard flash. Nothing is written and there's no conf
 disc stays in the drive, so the game still finds its CD folder. Code: `fancymenu/boot.c`.
 
 It does what the BIOS does when DIP switch 4 is set to flash (the 700A01 BIOS shell, flash boot
-at `0x803c20e0`):
+at `0x803c20e0`), and first puts back what the installer and the menu changed. The BIOS boots the
+flash straight after power-on and its RAM test: the CD drive untouched, RAM zero, sound and DMA
+idle. Here the disc was booted, the installer and the menu ran, and the menu may have sat idle for
+a long time. Steps:
 1. Select the onboard flash, bank 0: `0x1f500000` bits 4-5 = 0, bits 0-3 = 0 (the register reads
    back; bit 6 is kept).
 2. Check `PS-X EXE` at `0x1f000024`, and a CRC-32 of the header's bytes at offsets 0, 1, 2, 4, 8, ...
    below the program size against the word at `0x1f000020`.
-3. EnterCriticalSection, then the installer's own StopCallback (`0x8031ca3c`), which puts the
-   kernel's interrupt handlers back before the installer is overwritten.
-4. Copy the program from `0x1f000824` to its load address (the game's boot shell, at
+3. Sound off: every SPU voice keyed off, every volume 0, reverb/noise/pitch modulation off.
+4. CD drive reset: RESET- low on `0x1f560000` bit 0 for 2 frames (the BIOS's `ata_hard_reset`),
+   then wait up to 15 s for BSY to clear and 1 s more. A drive that doesn't answer is reported and
+   the boot goes on.
+5. DMA channels 0-6 stopped, MDEC reset, GPU command buffer reset, GPU IRQ acknowledged and DMA
+   request off.
+6. EnterCriticalSection, then the installer's own StopCallback (`0x8031ca3c`), which puts the
+   kernel's interrupt handlers back before the installer is overwritten; then I_MASK = 0,
+   I_STAT acknowledged, DICR cleared, DPCR = `0x07654321` (its reset value).
+7. Copy the program from `0x1f000824` to its load address (the game's boot shell, at
    `0x80300000`, over the installer), kicking the watchdog directly (`0x1f5c0000`).
-5. FlushCache (`A(0x44)`) and Exec (`A(0x43)`) with the header.
+8. Zero the RAM the program doesn't cover from `0x80010000` up to `0x80300000`, as the BIOS leaves
+   it (all but the stack and the 256-byte hand-off block below). This includes the menu itself:
+   the last stores run from a small trampoline on the stack.
+   (The omnimix's moved song select keeps arrays at `0x80229070`-`0x80236a70`, over the menu, and
+   expects them zero.)
+9. FlushCache (`A(0x44)`) and Exec (`A(0x43)`) with the header. If the program is a Konami boot
+   shell that reads `boot.from` (BOOT VER1.7 and VER1.9: 3rdMIX PLUS, 5thMIX, EXTREME and the
+   omnimix), it gets argc = 1, argv = `{"boot.from=flash.0"}`.
+
+Step 9 is the fix for "BOOT INSTALLED crashes on omni" (issue #2). The boot shell decides where the
+game's files come from by DIP switch 4 unless argv names it. With DIP 4 on the CD it passed
+`boot.from=cdrom`, and the game looked for its files in the disc's GAME.DAT/CARD.DAT. The omnimix's
+file names aren't on the disc, so it retried at BOOT CHECK forever. A stock mix may load from the
+disc that way. The argv makes every mix load from the flash, as a real flash boot does.
+3rdMIX KOREA2 (BOOT VER1.3) has no `boot.from` argument: it still picks the CD with DIP 4 on the CD.
+
+Progress is shown on screen. The text lines are: GAME FOUND IN THE FLASH, SOUND OFF,
+CD DRIVE: RESET..., then READY or NO ANSWER, then STARTING THE GAME. After that, a coloured
+square appears along the bottom of the screen for each step: white (hardware stopped), cyan
+(DMA/GPU), yellow (interrupts), green (copy done), magenta (RAM zeroed, jumping). Then the game's
+own screen appears. On a cabinet, the last thing seen says where it stopped.
 
 The menu code runs from `0x8022xxxx` and checks that the program misses it, its data and the
-stack. If the flash holds no valid program, the menu says "NO GAME IN THE FLASH" and stays up.
-The BIOS also tries PC card slots before the onboard flash; BOOT INSTALLED uses the onboard
-flash only.
+stack. The Exec header and argv sit at `0x8022ff00`, just below the data block, and `fancymenu.py
+compile` checks that the menu ends before them. If the flash holds no valid program, the menu says
+"NO GAME IN THE FLASH" and stays up. The BIOS also tries PC card slots before the onboard flash;
+BOOT INSTALLED uses the onboard flash only.
 
-In MAME (`tools/mame/lua/bootinstalled.lua` in DDRShine) an installed 5thMIX boots through its
-own BOOT CHECK to the attract loop, and an empty machine shows the message.
+In MAME (`tools/mame/lua/bootinstalled.lua` in DDRShine), the omnimix, EXTREME PRO and 5thMIX
+boot from the menu through their own BOOT CHECK and play, and an empty machine shows the message.
 
 ## Verify installed
 

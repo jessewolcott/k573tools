@@ -68,6 +68,7 @@ LOAD = 0x80300000
 MENU_ADDR = 0x80220000
 DATA_ADDR = 0x80230000
 DATA_MAX = LOAD - DATA_ADDR                 # 832 KB for pictures and video
+HANDOFF = DATA_ADDR - 0x100                 # BOOT INSTALLED's Exec header and argv (boot.c)
 MAGIC = b"FMN1"
 CALL_AT = 0x8030baec
 TEXT_MENU = 0x80317c08
@@ -142,8 +143,9 @@ def compile_menu(out=BIN, stub_out=STUB_BIN):
     """
     if _build("menu.c", "menu.ld", out) > DATA_ADDR - MENU_ADDR - 0x6000:  # room for its .bss
         raise SystemExit(f"menu.bin is {os.path.getsize(out)} bytes; it must end well before the data block")
-    if _build.end and _build.end > DATA_ADDR:
-        raise SystemExit(f"the menu's buffers (.bss) end at {_build.end:#x}, past the data block ({DATA_ADDR:#x})")
+    if _build.end and _build.end > HANDOFF:
+        raise SystemExit(f"the menu's buffers (.bss) end at {_build.end:#x}, past BOOT INSTALLED's "
+                         f"hand-off block ({HANDOFF:#x}, boot.c) below the data block")
     if _build("stub.c", "stub.ld", stub_out) > STUB_END - STUB_ADDR:
         raise SystemExit(f"stub.bin is {os.path.getsize(stub_out)} bytes; the room is {STUB_END - STUB_ADDR}")
     return out
