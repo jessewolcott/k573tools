@@ -68,6 +68,7 @@ LOAD = 0x80300000
 MENU_ADDR = 0x80220000
 DATA_ADDR = 0x80230000
 DATA_MAX = LOAD - DATA_ADDR                 # 832 KB for pictures and video
+HANDOFF = DATA_ADDR - 0x100                 # BOOT INSTALLED's Exec header and argv (boot.c)
 MAGIC = b"FMN1"
 CALL_AT = 0x8030baec
 TEXT_MENU = 0x80317c08
@@ -89,6 +90,10 @@ VRAM = {"header": (320, 0), "footer": (320, 24), "titles": (320, 40), "banner": 
 EXTRAS_MAGIC = b"XTR1"
 TEST_TITLE = "TEST MODE"
 BOOT_TITLE = "BOOT INSTALLED"
+VERIFY_TITLE = "VERIFY INSTALLED"
+VERIFY_MAGIC = b"VFY1"
+FLASH_BLOCK = 0x20000                        # verify sums: one per 128 KB block, as checksum.dat
+FLASH_ID = 0x20                              # onboard bytes the installer writes its machine ID into
 NO_ENTRY = 0xFFFFFFFF
 FPGA_FILE = "data/fpga/fpga_mp3.bin"        # the digital I/O board's FPGA bitstream (in the flash)
 
@@ -124,7 +129,10 @@ def _build(src, ld, out):
                     "-T", os.path.join(SRC, ld), "-o", elf, os.path.join(SRC, src), "-lgcc"],
                    check=True)
     subprocess.run([gcc.replace("-gcc", "-objcopy"), "-O", "binary", elf, out], check=True)
+    nm = subprocess.run([gcc.replace("-gcc", "-nm"), elf], check=True, capture_output=True, text=True).stdout
     os.remove(elf)
+    ends = [int(l.split()[0], 16) & 0xFFFFFFFF for l in nm.splitlines() if l.endswith(" _end")]
+    _build.end = ends[0] if ends else None       # the end of .bss (menu.ld's _end)
     return os.path.getsize(out)
 
 
@@ -135,6 +143,9 @@ def compile_menu(out=BIN, stub_out=STUB_BIN):
     """
     if _build("menu.c", "menu.ld", out) > DATA_ADDR - MENU_ADDR - 0x6000:  # room for its .bss
         raise SystemExit(f"menu.bin is {os.path.getsize(out)} bytes; it must end well before the data block")
+    if _build.end and _build.end > HANDOFF:
+        raise SystemExit(f"the menu's buffers (.bss) end at {_build.end:#x}, past BOOT INSTALLED's "
+                         f"hand-off block ({HANDOFF:#x}, boot.c) below the data block")
     if _build("stub.c", "stub.ld", stub_out) > STUB_END - STUB_ADDR:
         raise SystemExit(f"stub.bin is {os.path.getsize(stub_out)} bytes; the room is {STUB_END - STUB_ADDR}")
     return out
@@ -456,6 +467,95 @@ def boot_entry():
             "info": [("flash", "ONBOARD"), ("does", "NO INSTALL"), ("press", "1P START")]}
 
 
+def verify_entry():
+    """The VERIFY INSTALLED menu entry: checks the flash against this disc's images."""
+    return {"title": VERIFY_TITLE, "banner": plain_banner(VERIFY_TITLE, (30, 110, 60)),
+            "info": [("reads", "FLASH+CARD"), ("checks", "EVERY BLOCK"), ("writes", "NOTHING"),
+                     ("press", "1P START")]}
+
+
+# ---------------------------------------------------------------- VERIFY INSTALLED sums
+def flash_sums(img, skip=0):
+    """The sums VERIFY INSTALLED (fancymenu/verify.c) computes over a flash part, from its image.
+
+    The image is read as little-endian 32-bit words w; its first `skip` bytes count as zero
+    (FLASH_ID for the onboard image: the installer writes a machine ID there). Per 128 KB block:
+    e = sum(w & 0x00ff00ff), o = sum((w >> 8) & 0x00ff00ff) (mod 2**32, so e covers the even
+    bytes, lane 0, chips 31x, and o the odd bytes, lane 1, chips 27x), folded to 16 bits each as
+    (s + (s >> 16)) & 0xffff; the block's word is o16 << 16 | e16. Over the whole part a
+    Fletcher-style pair a = sum(w), b = sum of the running a (mod 2**32) catches moved data.
+    Returns (a, b, numpy uint32 array of block words)."""
+    if len(img) % 4:
+        raise ValueError("a flash image is a whole number of 32-bit words")
+    w = np.frombuffer(bytes(img), dtype="<u4").astype(np.uint32)
+    if skip:
+        w[:skip // 4] = 0
+    per = FLASH_BLOCK // 4
+    nb = -(-len(w) // per)
+    pad = np.zeros(nb * per, np.uint32)
+    pad[:len(w)] = w
+    blocks = pad.reshape(nb, per)
+    e = (blocks & np.uint32(0x00FF00FF)).sum(axis=1, dtype=np.uint32)
+    o = ((blocks >> np.uint32(8)) & np.uint32(0x00FF00FF)).sum(axis=1, dtype=np.uint32)
+
+    def lane(v):
+        return (v + (v >> np.uint32(16))) & np.uint32(0xFFFF)
+    vals = (lane(o) << np.uint32(16)) | lane(e)
+    run = np.cumsum(w, dtype=np.uint32)
+    a = int(run[-1]) if len(run) else 0
+    b = int(run.sum(dtype=np.uint32))
+    return a, b, vals.astype("<u4")
+
+
+def verify_record(onboard, card=None) -> bytes:
+    """One installer entry's expected sums for VERIFY INSTALLED, from its images (bytes or
+    paths; card None for an entry without a PC card image): onboard size, card size, the two
+    parts' (a, b) and then the onboard and card block words (flash_sums)."""
+    if isinstance(onboard, str):
+        onboard = open(onboard, "rb").read()
+    if isinstance(card, str):
+        card = open(card, "rb").read()
+    oa, ob, ov = flash_sums(onboard, FLASH_ID)
+    if len(onboard) > 0x1000000:
+        raise ValueError("an onboard flash image is at most 16 MB")
+    if card:
+        if len(card) > 0x4000000:
+            raise ValueError("a PC card image is at most 64 MB")
+        ca, cb, cv = flash_sums(card)
+    else:
+        ca, cb, cv = 0, 0, np.zeros(0, "<u4")
+    return struct.pack("<6I", len(onboard), len(card or b""), oa, ob, ca, cb) + ov.tobytes() + cv.tobytes()
+
+
+def source_bytes(src) -> bytes:
+    """The bytes of an isowrite source: ("bytes", data), ("file", path) or ("iso", path, lba,
+    size), as disc builders keep their file lists."""
+    if src[0] == "bytes":
+        return bytes(src[1])
+    if src[0] == "file":
+        return open(src[1], "rb").read()
+    if src[0] == "iso":
+        with open(src[1], "rb") as f:
+            f.seek(src[2] * 2048)
+            return f.read(src[3])
+    raise ValueError(f"not a finished file source: {src[0]!r}")
+
+
+def verify_records(menu, files) -> list:
+    """verify_record() for each entry of an installer menu [(title, "/cdrom/IN/xG", "/cdrom/IN/xC"
+    or None)], reading the images from a disc builder's file list {disc path: isowrite source}
+    (with every image already in its final form). Images shared by entries are summed once."""
+    seen, out = {}, []
+    for _, g, c in menu:
+        key = (g, c)
+        if key not in seen:
+            gb = source_bytes(files[g.replace("/cdrom/", "", 1)])
+            cb = source_bytes(files[c.replace("/cdrom/", "", 1)]) if c else None
+            seen[key] = verify_record(gb, cb)
+        out.append(seen[key])
+    return out
+
+
 def fpga_bitstream(images):
     """The FPGA bitstream (FPGA_FILE) from the first of `images` (onboard flash images: bytes or
     paths) that has it stored plainly, or None. Every DDR mix with the digital I/O board ships
@@ -475,16 +575,22 @@ def fpga_bitstream(images):
     return None
 
 
-def data_block(table_addr, entries, video=None, test=None, boot=False):
+def data_block(table_addr, entries, video=None, test=None, boot=False, verify=None):
     """entries: [{"title": str, "banner": PIL image (BANNER), "info": [(label, value)]}], the
     installer table's entries in order. video: mdecvid.encode_frames blob or None.
     boot: add BOOT INSTALLED as the first entry, selected at start (boots the game in the flash).
+    verify: None for no VERIFY INSTALLED, else [verify_record(...)] with one record per entry of
+    `entries`: adds VERIFY INSTALLED before TEST MODE (checks the flash against the records).
     test: None for no test mode, else {"fpga": bitstream bytes or None}: adds TEST MODE as the
     last entry (the hardware test mode; also entered at boot with DIP switch 1 on).
     -> bytes placed at DATA_ADDR."""
-    entries = ([boot_entry()] if boot else []) + list(entries) + ([test_entry()] if test is not None else [])
+    if verify is not None and len(verify) != len(entries):
+        raise SystemExit(f"verify: {len(verify)} records for {len(entries)} menu entries")
+    entries = ([boot_entry()] if boot else []) + list(entries) + ([verify_entry()] if verify is not None else []) \
+        + ([test_entry()] if test is not None else [])
     if not 1 <= len(entries) <= 16:
-        raise SystemExit("the graphical menu takes 1-16 entries (BOOT INSTALLED and TEST MODE included)")
+        raise SystemExit("the graphical menu takes 1-16 entries (BOOT INSTALLED, VERIFY INSTALLED and "
+                         "TEST MODE included)")
     blob = _Blob()
     blob.add(b"\0" * (12 * 4 + 16 * 12))     # the header, filled in below
     tables = blob.add(mdecvid.tables_blob())
@@ -504,13 +610,24 @@ def data_block(table_addr, entries, video=None, test=None, boot=False):
         ents.append((t, b, inf))
     vid = blob.add(video) if video else 0
     extras = 0
-    if test is not None or boot:
+    if test is not None or boot or verify is not None:
         font = _image(blob, to16(font_atlas()), *VRAM["font"])
         fpga = (test or {}).get("fpga") or b""
         fp = blob.add(fpga) if fpga else 0
+        sums = 0
+        if verify is not None:
+            # VFY1, count, then each entry's record address (identical records stored once)
+            addrs, stored = [], {}
+            for rec in verify:
+                if rec not in stored:
+                    stored[rec] = blob.add(rec)
+                addrs.append(stored[rec])
+            sums = blob.add(VERIFY_MAGIC + struct.pack(f"<{len(addrs) + 1}I", len(addrs), *addrs))
+        n_test = 1 if test is not None else 0
         extras = blob.add(EXTRAS_MAGIC + struct.pack(
-            "<6I", len(entries) - 1 if test is not None else NO_ENTRY, font, fp, len(fpga),
-            0 if boot else NO_ENTRY, 1 if boot else 0))
+            "<8I", len(entries) - 1 if test is not None else NO_ENTRY, font, fp, len(fpga),
+            0 if boot else NO_ENTRY, 1 if boot else 0,
+            len(entries) - 1 - n_test if verify is not None else NO_ENTRY, sums))
     if len(blob.b) > DATA_MAX:
         raise SystemExit(f"menu data is {len(blob.b)} bytes; the room is {DATA_MAX} "
                          f"(use a shorter background video)")

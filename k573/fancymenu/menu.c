@@ -13,9 +13,10 @@
  * watchdog routines, the JAMMA inputs read directly (debounced here), and SPU voices 0-2 for the
  * 2P side's sounds (SPU RAM 0x1000-0x100f; voices 0-3 in the test mode).
  *
- * The data block's extras (Data.reserved -> Extras) add two entries that aren't installs:
+ * The data block's extras (Data.reserved -> Extras) add entries that aren't installs:
  * BOOT INSTALLED (boot.c; first, and selected at start, so one press of Start boots the game in
- * the flash) and TEST MODE (test.c; last, and entered at once when DIP switch 1 is on).
+ * the flash), VERIFY INSTALLED (verify.c; before TEST MODE: checks the flash against the disc's
+ * images) and TEST MODE (test.c; last, and entered at once when DIP switch 1 is on).
  */
 typedef unsigned int u32;
 typedef unsigned short u16;
@@ -450,6 +451,8 @@ static void sunburst(int y0, u32 tick)
     }
 }
 
+#include "verify.c"
+
 static const signed char wave[16] = {0, 1, 2, 3, 3, 3, 2, 1, 0, -1, -2, -3, -3, -3, -2, -1};
 
 __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
@@ -459,6 +462,7 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
     const u32 *vframe = 0;
     u32 tick = 0, vf = 0;
     int n, sel = 0, confirm = 0, buf = 0, i, pitch, top, test_at = -1, boot_at = -1, first = 0;
+    int verify_at = -1;
     int message = 0;
     const u32 *table;
     const Extras *T;
@@ -474,6 +478,7 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
         if (T->test < D->count) test_at = (int)T->test;
         if (T->boot < D->count) boot_at = (int)T->boot;
         if (T->first < D->count) first = (int)T->first;
+        if (T->verify < D->count && T->sums) verify_at = (int)T->verify;
         font = (const Image *)T->font;
     }
     if (boot_at >= 0) sel = boot_at;
@@ -533,6 +538,9 @@ __attribute__((section(".text.entry"))) int fancy_menu(int a0, int a1)
             if ((edge & P1(J_START)) && sel == boot_at) {
                 boot_installed();            /* comes back only if the flash has no game */
                 message = 150;
+            } else if ((edge & P1(J_START)) && sel == verify_at) {
+                verify_installed(D, first);
+                if (fail) goto give_up;
             } else if ((edge & P1(J_START)) && sel == test_at) {
                 test_mode(D);
                 menu_voices();

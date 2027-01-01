@@ -23,7 +23,8 @@
  *   the pages say so and use what works (CPLD lamps, plain arrows).
  */
 
-/* The data block's extras (Data.reserved): the TEST MODE and BOOT INSTALLED entries */
+/* The data block's extras (Data.reserved): the TEST MODE, BOOT INSTALLED and VERIFY INSTALLED
+ * entries */
 #define EXTRAS_MAGIC 0x31525458u  /* "XTR1" */
 #define NO_ENTRY 0xffffffffu
 
@@ -34,6 +35,8 @@ typedef struct {
     u32 fpga, fpga_len;   /* the digital I/O board's bitstream, or 0 */
     u32 boot;       /* menu entry of BOOT INSTALLED, or NO_ENTRY */
     u32 first;      /* menu entries before the installer table's first (its index = sel - first) */
+    u32 verify;     /* menu entry of VERIFY INSTALLED, or NO_ENTRY */
+    u32 sums;       /* VERIFY INSTALLED's expected sums (verify.c, VSet), or 0 */
 } Extras;
 
 #define IO16(o) (*(volatile u16 *)(0x1f640000 + (o)))
